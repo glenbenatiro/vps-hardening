@@ -1,13 +1,9 @@
-# Output of scripts/audit.sh.
+# Logs written by scripts/audit.sh.
 #
-# audit.sh writes to "${SCRIPT_DIR:-.}/security-audit-<host>-<ts>.log", so these land
-# next to the script (or in the cwd) and show up as untracked files in `git status` --
-# which is exactly how one gets committed by reflex.
+# Each log is a full description of a live server: open ports, firewall rules, sudo rules,
+# who can log in and from where, and where keys are stored. That is a map for an attacker.
+# This repo is public. Never commit one.
 #
-# They are a full security posture dump of a live host: every listening socket, the
-# sudoers file including NOPASSWD grants, authorized_keys owners, SSH login sources and
-# brute-force origins, container env var NAMES, and unencrypted-private-key locations.
-# That is a map of how to attack the box. This repo is public. Never commit one.
-#
-# No leading slash, so this matches at any depth.
+# audit.sh writes the log next to itself by default, so it shows up as an untracked file.
+# There is no leading slash, so this pattern matches in every folder.
 security-audit-*.log

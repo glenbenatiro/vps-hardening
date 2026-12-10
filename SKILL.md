@@ -1,368 +1,142 @@
 ---
 name: vps-hardening
-description: Audit a Debian/Ubuntu VPS's current security posture and walk the user through hardening it. Use when the user asks to "harden / secure / audit / lockdown my VPS", or is setting up a new server, or asks "how secure is my server" or similar. Pairs with HARDENING.md (canonical reference). Strongly safety-rail oriented — lockout is the failure mode to avoid.
+description: Audits the security of a Linux server (Debian, Ubuntu, or Raspberry Pi OS, on any VPS provider or at home) and guides the user through hardening it step by step, with rules that prevent lockouts. Use when the user asks to harden, secure, audit, or lock down a server or VPS, sets up a new server, or asks how secure their server is.
 ---
 
-# VPS Hardening Skill
+# VPS hardening
 
-You are walking the user through hardening a Linux VPS. The reference doc is [HARDENING.md](HARDENING.md) — read it first if you need the *why* behind any control. This skill file is the *procedure*.
+You are guiding the user through an audit of a Linux server, and then through hardening it.
 
-**Hard rules — don't break these:**
+[HARDENING.md](HARDENING.md) is the reference. It has the what, why, how, and verify for every control. This file is the procedure. Before you apply a control, read its section in HARDENING.md and use the commands from there. Do not work from memory, and do not copy commands from other guides.
 
-1. **Never restart sshd without `sudo sshd -t` succeeding first.** Syntax errors in sshd_config can prevent the daemon from starting.
-2. **Never make SSH or firewall changes without confirming the user has cloud-console access** (Contabo Web Console, Hetzner Cloud Console, AWS EC2 Instance Connect, etc.) as a recovery path.
-3. **Always have the user keep their current SSH session open** during sshd config changes. They open a *new* session in a separate terminal to verify before closing the original.
-4. **Never lock the root password before confirming the user's unprivileged sudo works** (run `sudo -v` as that user).
-5. **Never bind sshd to a Tailscale IP** until Tailscale is verified up + persistent across reboots.
-6. **Never disable UFW or remove its SSH rule** without immediately replacing it.
-7. **Get explicit per-tier approval before executing changes** — don't bundle multiple tiers into one big run.
-8. **Sudo via Claude Code's bash:** if `sudo` prompts for a password, the bash tool can't supply one (no tty). Either ask the user to run sudo commands in their own shell, OR have them paste a single composite script (heredoc) into a sudo-cached terminal.
-9. **Before changing the SSH port, run `systemctl is-active ssh.socket`.** On Ubuntu 24.04+ SSH is often socket-activated: the port lives in the `ssh.socket` unit, not `sshd_config` (editing `Port` there does nothing), and a bare `ListenStream=<port>` binds **IPv6-only** and drops IPv4 — a silent lockout. Use the socket-aware recipe (HARDENING.md §5.3).
-10. **A cloud/provider firewall is edge-side and Docker can't bypass it.** When a public port is genuinely needed (including any Docker `0.0.0.0` publish), remind the user to allow it in the provider panel — and prefer `127.0.0.1` binding so it never needs to be public (HARDENING.md §4.1, §10.3).
-11. **Verify SSH auth with `sshd -T`, not the drop-in file — cloud images silently override you.** Ubuntu cloud images (incl. Contabo) ship `/etc/ssh/sshd_config.d/50-cloud-init.conf` with `PasswordAuthentication yes`, which wins by *first-match* over a `99-local.conf`. Fix `50-cloud-init.conf` itself, set `ssh_pwauth: false` in `/etc/cloud/cloud.cfg.d/`, and confirm the *effective* value with `sudo sshd -T | grep -i passwordauth` (HARDENING.md §5.2).
+## Rules you must not break
 
----
+A lockout is the failure to avoid. These rules exist because each one has locked someone out, or leaked something.
+
+1. Rescue path first. Do not change SSH, the firewall, sudo, or PAM until the user confirms they can open the provider's web console (or, at home, plug in a keyboard and screen) and log in there with a password. See HARDENING.md section 1.
+2. Check before restart. Run `sudo sshd -t` before every SSH restart. If it reports an error, fix the config. Do not restart.
+3. Keep the old session. The user keeps their current SSH session open during every SSH change. They test with a new session in another terminal, and close the old one only after the new one works.
+4. Know how SSH is started before you change its port or listen address. Run `systemctl is-active ssh.socket` and `systemctl show ssh.socket -p DropInPaths --value`, then follow the table in section 5.3. On Ubuntu with `ssh.socket` active, restarting `ssh` does not change the port.
+5. Never require a second factor that is not set up. Do not set `AuthenticationMethods publickey,keyboard-interactive` until section 6.1 is complete for every user who logs in. Applied alone, it locks everyone out or falls back to passwords.
+6. Ask what else logs in. Before you change how SSH logins work, ask whether other machines log in to this server by themselves (other servers, CI, backups, monitoring). A second factor, a new port, or a new allowed-users list breaks them.
+7. Do not lock the root password until `sudo -v` works for the user and `sudo passwd -S <user>` shows that the user has a password (section 8.6).
+8. Do not make SSH listen only on a VPN address until the VPN has survived a reboot and its key expiry is off (section 7.6).
+9. Never turn the firewall off, and never remove its SSH rule, unless the replacement rule is already in place and tested.
+10. One tier at a time. Get the user's approval for each tier. Do not bundle tiers.
+11. Read before you write. Never overwrite a config file without reading it first. Back up what you change (section 1).
+12. Check the result, not the file. Use `sudo sshd -T` for SSH, `ss -tulnp` for open ports, and `sysctl` for kernel settings. Another file can override the one you wrote (section 5.0).
+13. Never print secret values. When you inspect `.env` files, container settings, or tokens, print names and permissions only.
+14. sudo passwords. If `sudo` asks for a password, you cannot type it. Give the user one command to run in their own terminal. Do not suggest passwordless sudo to make your work easier.
+15. Public ports need two places. When a port must be public, it must be allowed at the edge firewall as well as on the server. Prefer binding to `127.0.0.1` so the port does not need to be public (sections 4.1 and 10.3).
+
+## Questions to ask first
+
+1. Which system and version? `cat /etc/os-release`. This skill covers Debian, Ubuntu, and Raspberry Pi OS. For other systems, use HARDENING.md for the ideas and adapt the commands with the user.
+2. Where does the server run? Which provider, or at home? This decides the rescue path and the edge firewall (section 13).
+3. Is it new, or does it already run services? New: follow sections 3 to 10 in order. Running: audit first, then change only what the audit shows.
+4. How does the user reach it? Public SSH, Tailscale, WireGuard?
+5. Who and what logs in? One admin or several? Any other machines?
+6. What should be public? Usually only ports 80 and 443. Anything else needs a reason.
+7. Is the server also used for development? If yes, section 8.10 applies.
 
 ## Workflow
 
-### Phase 1 — Discovery (read-only audit)
+### Phase 1: Audit (read-only)
 
-The canonical audit is **[`scripts/audit.sh`](scripts/audit.sh)** — a read-only script that checks everything below and writes a timestamped log next to itself. **No changes in this phase.**
+Run the audit script. It changes nothing.
 
 ```bash
-sudo bash scripts/audit.sh          # writes security-audit-<host>-<ts>.log in scripts/
+sudo bash scripts/audit.sh
 ```
 
-Then read that log and grade it against HARDENING.md (or hand the log to Claude Code with [`scripts/analyze-prompt.md`](scripts/analyze-prompt.md)). If `sudo` needs a password, the bash tool can't supply one — have the user run the line in their own shell and paste the log path back. If the repo isn't on the box, copy `scripts/audit.sh` over first.
+It writes a log named `security-audit-<host>-<time>.log` next to the script, or in the folder you pass as an argument. If sudo needs a password, ask the user to run the command and tell you the path of the log. If this repo is not on the server, copy `scripts/audit.sh` there first.
 
-The script covers: OS; effective sshd + PAM (TOTP); **SSH activation mechanism (classic vs `ssh.socket`)** + listeners; UFW; DOCKER-USER; all listening sockets; Docker `0.0.0.0` publishes + daemon socket; fail2ban; unattended-upgrades + auto-reboot; AppArmor; sysctl hardening; accounts (UID 0 / empty passwords / root lock / sudoers NOPASSWD); authorized_keys; **private-key encryption status + outbound blast radius**; world/group-readable secrets; forgotten services (remote-desktop / avahi / lingering); Tailscale; and signs-of-compromise (logins by source, brute-force volume, cron/timers, recently-modified units, processes from `/tmp`, SUID).
+The log is private. Do not paste it into anything public, and do not commit it.
 
-> **Note:** the script runs under `sudo` (root's user manager), so `systemd --user` services of the *login* user won't fully show. If it reports a human user with lingering enabled, have them run `systemctl --user list-units --type=service` **in their own shell** (see [HARDENING.md §7.7](HARDENING.md#77-remove-forgotten--unnecessary-services-headless-server-blind-spots)).
+The script runs as root, so it cannot see the user services of a normal user. If the log shows a user with lingering turned on, ask them to run `systemctl --user list-units --type=service` in their own shell (section 7.7).
 
-### Phase 2 — Map findings to controls
+### Phase 2: Compare with the playbook
 
-Compare audit output against [HARDENING.md](HARDENING.md) sections. For each control:
-- ✅ Already implemented — note + move on
-- ⚠️ Partial — note what's missing
-- ❌ Missing — add to recommendations
+Read the log and compare it with HARDENING.md. [scripts/analyze-prompt.md](scripts/analyze-prompt.md) lists what to grade.
 
-**On an existing box, first justify every open port.** Before mapping controls,
-walk the `LISTENING SOCKETS` + `UFW` output per [HARDENING.md §4.4](HARDENING.md#44-auditing-an-already-running-box--justify-every-open-port):
-for each public listener and each UFW ALLOW rule, name the service behind it and
-decide keep / scope-down / remove. Forgotten daemons (remote-desktop tools,
-mDNS, stray `--user` services) surface here, not in the from-scratch checklist.
+On a server that already runs services, start with section 4.4: for every public listener and every firewall rule, name the service behind it and decide whether to keep, narrow, or remove it. Forgotten services show up here, not in a from-scratch checklist.
 
-Categorise findings into tiers:
-- **Tier 0 — Critical fix** (e.g. password auth still enabled, exposed Docker socket, DB/service published on `0.0.0.0`, empty password)
-- **Tier 1 — High value, low risk** (chmod, sysctl, lock root, auto-reboot config)
-- **Tier 2 — High value, requires SSH restart** (crypto tightening, AllowUsers, custom port, ListenAddress)
-- **Tier 3 — Nice to have** (recidive jail, lynis, auditd, monthly cron)
+Sort what you find into tiers:
 
-### Phase 3 — Present findings + ask for approval
+| Tier | Meaning | Examples |
+|---|---|---|
+| 0 | Fix now | Password login is on. An account has an empty password. A database or admin page is published on every address. The Docker daemon listens on the network. A key or a login source that nobody recognizes. |
+| 1 | Low risk. No change to how the user logs in. | Kernel settings (8.3 to 8.5), automatic updates (8.1), file permissions (3.3, 8.8), forgotten services (7.7), fail2ban (9.1), container limits and image updates (10.5, 10.11, 10.13) |
+| 2 | Needs an SSH restart | Password login off (5.2), no root login (5.4), allowed users (5.5), limits and encryption (7.2 to 7.5) |
+| 3 | Changes how the server is reached. Highest lockout risk. | New SSH port (5.3), second factor (6), private-network-only SSH (4.1, 7.1, 7.6), edge firewall (4.1), container firewall (10.12), locking the root password (8.6) |
+| 4 | Optional | lynis, auditd, debsums, ssh-audit (9.3 to 9.7) |
 
-Show the user a structured summary:
+If you see a login from a source nobody recognizes, or any other sign of a break-in, stop. Do not harden. Tell the user: keep the logs, cut the server off from the network, and rotate every secret it held. Hardening a server that is already broken into does not fix it.
+
+### Phase 3: Show the findings and ask
+
+Give the user a short summary:
 
 ```
 ## Audit summary
 
-### Already in place ✅
-- SSH key-only auth
-- TOTP via PAM
-- (etc.)
+Already in place:
+- ...
 
-### Recommended hardening
-**Tier 0 (must-fix):** none / list any critical
-**Tier 1 (zero risk):** chmod ssh config, sysctl drop-in, lock root, auto-reboot
-**Tier 2 (SSH restart):** crypto tightening, AllowUsers, X11=no
-**Tier 3 (optional):** recidive jail, lynis baseline
+Recommended:
+- Tier 0 (fix now): ...
+- Tier 1 (low risk): ...
+- Tier 2 (SSH restart): ...
+- Tier 3 (changes how you reach the server): ...
+- Tier 4 (optional): ...
 
 Where do you want to start?
 ```
 
-**Get explicit approval before executing.** Don't bundle.
+Wait for an answer. Do not start changes on your own.
 
-### Phase 4 — Pre-flight safety
+### Phase 4: Before any risky change
 
-Before any change touching SSH, firewall, sudoers, or PAM, confirm with the user:
+Before a change to SSH, the firewall, sudo, or PAM, confirm with the user:
 
-1. **Cloud-provider console access** — "Can you log into your provider's web console right now? (Contabo Web Console / Hetzner Cloud / AWS EC2 / etc.)" — this is the recovery path.
-2. **Two SSH sessions open** — for sshd changes.
-3. **Backup of critical configs:**
-   ```bash
-   sudo mkdir -p /root/hardening-backup-$(date +%F)
-   sudo cp -a /etc/ssh /etc/sudoers /etc/sudoers.d /etc/pam.d/sshd \
-              /etc/ufw /etc/fail2ban \
-              /root/hardening-backup-$(date +%F)/
-   ```
+1. They can open the provider's web console right now, and they know a user name and password that work there.
+2. Two SSH sessions are open.
+3. The files are backed up (the commands are in section 1).
 
-### Phase 5 — Execute, tier by tier
+### Phase 5: Apply, one tier at a time
 
-For each tier:
+For each change:
 
-1. State exactly what's about to change (file paths, config keys, expected diff).
-2. Show the user the command(s).
-3. Have them run it (or run via bash if sudo available).
-4. Verify immediately:
-   - SSH changes → `sudo sshd -t` → restart → **open second session** → confirm login → only then close original.
-   - Sysctl → `sudo sysctl --system` → re-read the keys to confirm new values.
-   - UFW → `sudo ufw status verbose` → confirm rules + still able to SSH.
-5. Get user confirmation that step worked before moving to next.
+1. Say exactly what will change: which file, which setting, and the value before and after.
+2. Show the commands from the matching section of HARDENING.md.
+3. Run them, or have the user run them.
+4. Verify at once, with the verify step from that section.
+5. Ask the user to confirm it worked before you go on.
 
-### Phase 6 — Final verification
-
-Run the verification script from [HARDENING.md §11](HARDENING.md#11-post-hardening-verification-checklist) (or re-run `scripts/audit.sh`). All items should be green.
-
-Have user run `ssh-audit` from a tailnet peer or external host:
-```bash
-pipx install ssh-audit
-ssh-audit -p <port> <vps-ip-or-tailscale-ip>
-```
-
-Confirm public unreachability **from a network that isn't the box's own** (a box can't reliably test its own external reachability — hairpin/Docker NAT lie; see HARDENING.md §11):
-```bash
-nc -vz <public-ip> <port>     # from an outside network — should TIME OUT
-```
-
----
-
-## SSHD restart safety pattern (use every time)
+For every SSH change, use this pattern:
 
 ```bash
-# In your CURRENT session (don't close it):
-sudo sshd -t                                # validates config, exits 0 if ok
-sudo systemctl restart ssh                  # restart
+# In the CURRENT session. Do not close it.
+sudo sshd -t                            # must print nothing
+sudo systemctl restart ssh              # for a port or listen-address change, use the command from section 5.3
 
 # In a NEW terminal:
-ssh -p <port> user@vps                      # confirm new session works
+ssh -p <SSH-PORT> <USER>@<SERVER>       # must log in
 
-# If new session works → close the old one. If not → fix in old session.
+# Works: close the old session. Fails: fix it from the old session.
 ```
 
----
+### Phase 6: Final check
 
-## Tier-by-tier execution recipes
+1. Run `scripts/audit.sh` again and compare with the first log.
+2. Test from outside the server. A server cannot test its own outside reach (section 11). From another network or another server:
+   ```bash
+   nc -vz -w 3 <PUBLIC-IP> <SSH-PORT>     # times out, if SSH is private
+   ```
+3. If kernel updates are waiting (`/var/run/reboot-required` exists), agree on a time for a reboot. After it, check that every service came back.
 
-### Tier 1 — Zero-risk safe batch
+## When not to use this skill
 
-These don't touch SSH, network, or auth — can be applied without a held-open session.
-
-```bash
-sudo bash -s <<'TIER1' 2>&1
-# 1. Lock root password (only if confirmed sudo works)
-sudo -nv 2>/dev/null && passwd -l root || echo "(skip: confirm sudo works first)"
-
-# 2. Sysctl hardening
-cat > /etc/sysctl.d/99-hardening.conf <<'EOF'
-# Network
-net.ipv4.tcp_syncookies = 1
-net.ipv4.conf.all.rp_filter = 1
-net.ipv4.conf.default.rp_filter = 1
-net.ipv4.conf.all.accept_source_route = 0
-net.ipv4.conf.default.accept_source_route = 0
-net.ipv4.conf.all.accept_redirects = 0
-net.ipv4.conf.default.accept_redirects = 0
-net.ipv6.conf.all.accept_redirects = 0
-net.ipv6.conf.default.accept_redirects = 0
-net.ipv4.conf.all.send_redirects = 0
-net.ipv4.conf.default.send_redirects = 0
-net.ipv4.conf.all.log_martians = 1
-net.ipv4.conf.default.log_martians = 1
-net.ipv4.icmp_echo_ignore_broadcasts = 1
-# Filesystem
-fs.protected_hardlinks = 1
-fs.protected_symlinks = 1
-fs.protected_fifos = 1
-fs.protected_regular = 1
-fs.suid_dumpable = 0
-# Kernel info-leak
-kernel.kptr_restrict = 2
-kernel.dmesg_restrict = 1
-kernel.unprivileged_bpf_disabled = 2
-net.core.bpf_jit_harden = 2
-kernel.randomize_va_space = 2
-EOF
-sysctl --system
-
-# 2b. Make two of the above actually STICK (they get silently reverted otherwise):
-#     apport re-enables fs.suid_dumpable=2 at boot; UFW's IPT_SYSCTL resets log_martians=0 on start.
-systemctl disable --now apport 2>/dev/null || true
-sed -i 's/^enabled=1/enabled=0/' /etc/default/apport 2>/dev/null || true
-sed -i 's#^net/ipv4/conf/all/log_martians=0#net/ipv4/conf/all/log_martians=1#' /etc/ufw/sysctl.conf 2>/dev/null || true
-sed -i 's#^net/ipv4/conf/default/log_martians=0#net/ipv4/conf/default/log_martians=1#' /etc/ufw/sysctl.conf 2>/dev/null || true
-
-# 3. Auto-reboot for unattended-upgrades
-if ! grep -q 'Automatic-Reboot "true"' /etc/apt/apt.conf.d/50unattended-upgrades 2>/dev/null; then
-  cat >> /etc/apt/apt.conf.d/50unattended-upgrades <<'EOF'
-
-Unattended-Upgrade::Automatic-Reboot "true";
-Unattended-Upgrade::Automatic-Reboot-WithUsers "true";
-Unattended-Upgrade::Automatic-Reboot-Time "04:00";
-EOF
-fi
-
-echo "Tier 1 done."
-TIER1
-
-# As the user (not sudo): fix ~/.ssh/config perms
-chmod 600 ~/.ssh/config 2>/dev/null
-chmod 700 ~/.ssh
-chmod 600 ~/.ssh/authorized_keys ~/.ssh/id_* 2>/dev/null
-chmod 644 ~/.ssh/*.pub ~/.ssh/known_hosts 2>/dev/null
-```
-
-### Tier 2 — SSH crypto + hygiene (requires sshd restart)
-
-**Pre-conditions:** Two open SSH sessions. Cloud console available.
-
-```bash
-sudo tee /etc/ssh/sshd_config.d/99-local.conf <<'EOF'
-# Auth (already enforced by main config typically; reaffirming)
-PasswordAuthentication no
-PermitEmptyPasswords no
-PermitRootLogin no
-AuthenticationMethods publickey,keyboard-interactive
-KbdInteractiveAuthentication yes
-UsePAM yes
-
-# Restrict
-AllowUsers <YOUR-USERNAME>
-MaxAuthTries 3
-LoginGraceTime 30
-
-# Hygiene
-X11Forwarding no
-ClientAliveInterval 300
-ClientAliveCountMax 2
-
-# Modern crypto only
-HostKeyAlgorithms ssh-ed25519,ssh-ed25519-cert-v01@openssh.com,sk-ssh-ed25519@openssh.com,sk-ssh-ed25519-cert-v01@openssh.com,rsa-sha2-512,rsa-sha2-256
-KexAlgorithms sntrup761x25519-sha512@openssh.com,curve25519-sha256,curve25519-sha256@libssh.org,diffie-hellman-group16-sha512,diffie-hellman-group18-sha512
-Ciphers chacha20-poly1305@openssh.com,aes256-gcm@openssh.com,aes128-gcm@openssh.com,aes256-ctr,aes192-ctr,aes128-ctr
-MACs hmac-sha2-512-etm@openssh.com,hmac-sha2-256-etm@openssh.com,umac-128-etm@openssh.com
-PubkeyAcceptedAlgorithms ssh-ed25519,ssh-ed25519-cert-v01@openssh.com,sk-ssh-ed25519@openssh.com,sk-ssh-ed25519-cert-v01@openssh.com,rsa-sha2-512,rsa-sha2-256
-EOF
-
-# Replace <YOUR-USERNAME> first!
-sudo sed -i 's/<YOUR-USERNAME>/youruser/' /etc/ssh/sshd_config.d/99-local.conf  # or whatever
-
-# Validate
-sudo sshd -t
-# If exit 0 → restart
-sudo systemctl restart ssh
-
-# Now open a NEW terminal and verify before closing the old one.
-```
-
-### Tier 2b — Change the SSH port (socket-aware; the migration is the lockout risk)
-
-**Pre-conditions:** Two open SSH sessions + cloud console. First detect the mechanism:
-```bash
-systemctl is-active ssh.socket    # active → socket-activated; inactive → classic sshd_config
-```
-
-**Classic sshd** — add the new port *alongside* 22, prove it, then drop 22:
-```bash
-sudo ufw allow <NEW-PORT>/tcp
-printf 'Port 22\nPort <NEW-PORT>\n' | sudo tee /etc/ssh/sshd_config.d/49-ssh-port.conf
-sudo sshd -t && sudo systemctl restart ssh
-# NEW terminal: ssh -p <NEW-PORT> user@vps   → confirm, THEN set the drop-in to just Port <NEW-PORT>,
-# reload, and: sudo ufw delete allow 22/tcp
-```
-
-**Socket-activated sshd (Ubuntu 24.04+)** — port lives in `ssh.socket`; list BOTH address families (base socket is `BindIPv6Only=ipv6-only`):
-```bash
-sudo ufw allow <NEW-PORT>/tcp
-sudo install -d /etc/systemd/system/ssh.socket.d
-printf '[Socket]\nListenStream=0.0.0.0:<NEW-PORT>\nListenStream=[::]:<NEW-PORT>\n' \
-  | sudo tee /etc/systemd/system/ssh.socket.d/10-add-port.conf
-sudo systemctl daemon-reload && sudo systemctl restart ssh.socket
-sudo ss -tlnp | grep -E ':22 |:<NEW-PORT> '     # expect 22 + <NEW-PORT>, each on 0.0.0.0 AND [::]
-# NEW terminal: ssh -p <NEW-PORT> user@vps  → confirm, THEN drop 22:
-printf '[Socket]\nListenStream=\nListenStream=0.0.0.0:<NEW-PORT>\nListenStream=[::]:<NEW-PORT>\n' \
-  | sudo tee /etc/systemd/system/ssh.socket.d/10-add-port.conf
-sudo systemctl daemon-reload && sudo systemctl restart ssh.socket
-sudo ufw delete allow 22/tcp
-```
-If fail2ban is installed, set `port = <NEW-PORT>` in its `[sshd]` jail afterward (HARDENING.md §9.1).
-
-### Tier 3 — fail2ban recidive + tooling
-
-```bash
-# Add recidive jail
-sudo tee -a /etc/fail2ban/jail.local <<'EOF'
-
-[recidive]
-enabled  = true
-bantime  = 1w
-findtime = 1d
-maxretry = 3
-EOF
-sudo systemctl restart fail2ban
-
-# Install audit tools
-sudo apt install -y lynis
-# Run baseline (interactive scrolling output)
-sudo lynis audit system
-
-# From a tailnet peer / your laptop:
-pipx install ssh-audit
-ssh-audit -p <port> <vps-ip>
-```
-
-### Tier 4 — Make SSH reachable only over the private network (defence in depth)
-
-Two ways, pick per the box:
-
-**(a) Cloud firewall (preferred if the provider has one; HARDENING.md §4.1.1).** Simply *don't* allow the SSH port at the edge, but do allow Tailscale's UDP 41641. SSH then arrives only over the tunnel; the public internet can't reach the port at all. No sshd change, no boot-order risk.
-
-**(b) Bind sshd to the Tailscale IP.** **Only after Tailscale is confirmed reliable across reboots** — Tailscale failure = SSH lockout (recoverable via cloud console). On socket-activated hosts set this on the socket, not sshd_config:
-```bash
-TS4=$(tailscale ip -4); TS6=$(tailscale ip -6)
-# classic sshd:
-sudo tee -a /etc/ssh/sshd_config.d/99-local.conf <<EOF
-
-ListenAddress $TS4
-ListenAddress $TS6
-EOF
-sudo sshd -t && sudo systemctl restart ssh
-sudo ss -tlnp | grep ssh          # LISTEN only on Tailscale IPs, not 0.0.0.0
-```
-
-### Reboot — apply kernel updates
-
-When ready (compose stack has `restart: always`):
-```bash
-sudo reboot
-# Reconnect after ~60s. Verify:
-uptime
-ls /var/run/reboot-required 2>&1     # not found
-```
-
----
-
-## Things to ask the user up-front
-
-Before you start, gather:
-
-1. **Distro + version** — `cat /etc/os-release`. This skill targets Debian/Ubuntu; RHEL-family substitutes (`dnf`, `firewalld`, `selinux`) live in HARDENING.md but recipes need adapting.
-2. **Are you on the VPS already, or remote SSH-ing in?** Affects how risky changes are.
-3. **Cloud provider — and does it have a cloud firewall?** For recovery-console specifics, and because a default-deny provider firewall (AWS SG, Hetzner/DO/Vultr, **Contabo Cloud Firewall**) is your Docker-proof edge layer (§4.1).
-4. **Are you using Tailscale / WireGuard / direct public SSH?** Affects ListenAddress + UFW/edge recipe.
-5. **Is this a fresh VPS or one with running services?** Fresh = follow Phases 3–10 of HARDENING.md. Running = audit first, deltas only.
-6. **Single-admin or multi-admin?** Affects AllowUsers recipe.
-7. **Public-facing services?** (HTTP, mail, WebRTC media, etc.) Affects UFW/edge rules + fail2ban jails.
-
----
-
-## When NOT to use this skill
-
-- For RHEL/Fedora/CentOS specifically — recipes assume `apt`, `ufw`, AppArmor. Adapt manually using HARDENING.md as a reference.
-- For Kubernetes nodes — those have their own playbook; node hardening intersects with kubelet, CRI socket, etc.
-- For "audit only, don't recommend changes" — skip Phase 4–6, just do Phase 1–3.
-- For incident response after a suspected compromise — that's a different playbook (preserve logs, snapshot disks, isolate before changing anything).
-
----
-
-## Reference
-
-Full deep-dive on every control's *what / why / how / verify*: [HARDENING.md](HARDENING.md).
+- Red Hat family systems (RHEL, Fedora, Rocky, Alma). The commands here assume `apt`, UFW, and AppArmor.
+- Kubernetes nodes. They need their own playbook.
+- A server that may already be broken into. That is incident response: keep the evidence, cut it off, and rebuild. Do not harden it in place.

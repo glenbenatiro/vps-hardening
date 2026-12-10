@@ -1,62 +1,74 @@
 # vps-hardening
 
-A reusable VPS hardening playbook + Claude Code skill, distilled from a real audit of an Ubuntu 24.04 box on Contabo.
+A hardening playbook for Linux servers. It comes with a read-only audit script and a Claude Code skill that walks you through the work.
 
-Works two ways: **harden a fresh server** top-to-bottom, or **audit an existing one** — enumerating what's actually open and justifying every listening port and firewall rule (§4.4), which is where forgotten daemons, stray credentials, and exposed admin UIs surface.
+It is written for small setups: one person or a small team that runs a handful of servers. It fits a VPS from any provider (Contabo, Hetzner, DigitalOcean, Vultr, AWS Lightsail, and others) and a server you keep at home, such as a Raspberry Pi. The commands target Debian, Ubuntu, and Raspberry Pi OS.
 
-## What's in here
+You can use it in two ways:
+
+- Harden a new server from top to bottom.
+- Audit a server that is already running. You list what is really open, and you give a reason for every listening port and every firewall rule (section 4.4). This is where forgotten services, stray credentials, and exposed admin pages show up.
+
+## What is in here
 
 | File | Purpose |
 |---|---|
-| **[HARDENING.md](HARDENING.md)** | The comprehensive reference doc. Each control has *what / why / how / verify*. Read top-to-bottom for a fresh server, or jump to the relevant section as a lookup. Covers cloud/provider firewalls (incl. the **Contabo Cloud Firewall**), socket-activated SSH on Ubuntu 24.04, the Docker-bypasses-UFW problem, and reverse-proxy hardening — locking the origin to a CDN's IP ranges (Cloudflare), DNS-01 certificates, and shared security headers. |
-| **[SKILL.md](SKILL.md)** | A Claude Code skill that walks an LLM (or a human) through auditing + hardening a VPS interactively, with safety rails. References HARDENING.md as the canonical reference. |
-| **[scripts/audit.sh](scripts/audit.sh)** | A self-contained **read-only** audit (makes no changes). Run it, and it writes a timestamped log next to itself. |
-| **[scripts/analyze-prompt.md](scripts/analyze-prompt.md)** | A prompt for Claude Code to read the audit log and grade the box PASS/ATTENTION/FAIL against the playbook. |
-| **README.md** | This file. |
+| [HARDENING.md](HARDENING.md) | The playbook. Each control says what it is, why it helps, how to apply it, and how to verify it. Read it top to bottom for a new server, or jump to one section. |
+| [SKILL.md](SKILL.md) | A Claude Code skill. It guides an AI agent (or a person) through an audit and then the hardening, one small step at a time, with rules that prevent lockouts. |
+| [scripts/audit.sh](scripts/audit.sh) | A read-only audit. It changes nothing. It writes one log file that describes the server's security setup. |
+| [scripts/analyze-prompt.md](scripts/analyze-prompt.md) | A prompt for Claude Code. It reads the audit log and grades each area as PASS, ATTENTION, or FAIL against the playbook. |
+| [scripts/docker-user-firewall.sh](scripts/docker-user-firewall.sh) | A small firewall script for Docker hosts. It closes every published container port except the ones you list (section 10.12). |
 
-## Two ways to use it
+## How to use it
 
-### 1. Manual
+### By hand
 
-Read [HARDENING.md](HARDENING.md). Follow the phase order (§3–§10) on a fresh VPS, or use individual sections to fill gaps on an existing one. Run §11 (or `scripts/audit.sh`) to verify.
+Read [HARDENING.md](HARDENING.md). On a new server, follow the phases in order (sections 3 to 10). On a running server, use the sections you need. Then run `scripts/audit.sh` to check your work.
 
-### 2. AI-assisted (Claude Code skill)
+### With Claude Code
 
 Install the skill once:
 
 ```bash
-# Clone or symlink this folder into ~/.claude/skills/
-ln -s ~/Projects/vps-hardening ~/.claude/skills/vps-hardening
+git clone https://github.com/glenbenatiro/vps-hardening.git ~/vps-hardening
+mkdir -p ~/.claude/skills
+ln -s ~/vps-hardening ~/.claude/skills/vps-hardening
 ```
 
-Then in Claude Code, invoke `/vps-hardening` (or just describe the task — Claude Code will pick up the skill from its frontmatter description). Claude will:
+Then, in Claude Code on the server, type `/vps-hardening` or describe the task ("audit this server", "harden this VPS"). Claude will:
 
-1. Run a read-only audit of the current server (`scripts/audit.sh`).
-2. Map findings to controls in HARDENING.md.
-3. Show you a tiered list of recommendations.
-4. Walk you through changes one tier at a time, with safety rails (cloud-console check, two-session SSH pattern, sshd validation before restart).
+1. Run the read-only audit (`scripts/audit.sh`).
+2. Compare the results with HARDENING.md.
+3. Show you a list of recommendations, grouped by risk.
+4. Apply the changes you approve, one group at a time, and verify each one.
 
-The skill is opinionated about safety — it won't bundle multiple tiers, won't restart sshd without `sshd -t` succeeding, and won't bind sshd to a Tailscale IP without explicit confirmation that Tailscale is reliable on that host.
+The skill is strict about safety. It will not change SSH or the firewall until you confirm you have another way in. It will not restart SSH on a config that fails validation. It will not apply several groups of changes in one go.
 
 ## Scope
 
-- **Targets:** Debian / Ubuntu (tested on Ubuntu 24.04 LTS). Mostly portable to Debian 12+, Ubuntu 22.04+. Notes for RHEL-family inline where commands diverge.
-- **Audience:** solo dev / small-team running 1–10 VPS instances. Personal projects, side-business infra, hobby services.
-- **Out of scope:** enterprise compliance (CIS L2, STIG, PCI-DSS), centralised log shipping, HIDS at scale, K8s node hardening.
+- Systems: Debian 12 and later, Ubuntu 22.04 and later, and Raspberry Pi OS. Most testing was on Ubuntu 24.04 LTS. Section 13 of the playbook lists the differences between systems.
+- Size: one to ten servers that you manage yourself. Personal projects, a small business, client work.
+- Not covered: formal compliance programs (CIS Level 2, STIG, PCI DSS), central log collection, Kubernetes, and Red Hat family systems. The ideas still apply to Red Hat family systems, but the commands differ.
 
 ## Threat model in one paragraph
 
-A public IPv4 address is constantly probed by automated bots looking for default-port SSH, weak passwords, exposed services, and known CVEs. This playbook makes those attacks impossible (key+TOTP auth, SSH on a private overlay, automatic patching) and contains the blast radius if a service-level vulnerability is ever exploited (UFW + AppArmor + sysctl). A determined targeted attacker can still find paths in; this isn't a state-actor playbook. It is a "make sure you're not the easy mark" playbook.
+Any server with a public address is probed all day by automated scanners. They look for SSH with weak logins, services that were opened by mistake, and software with known bugs. This playbook closes those doors: SSH is reachable only over a private network and needs a key (and a second factor if you want one), the firewall denies by default, and security updates install themselves. It also limits the damage if one service is broken into, so that one mistake does not hand over the whole machine. It will not stop a skilled attacker who targets you for months. The goal is that your server is not the easy one.
 
 ## Conventions
 
-- Each control in HARDENING.md follows **What → Why → How → Verify** so it works as both a reference and an executable runbook.
-- Code blocks are copy-paste ready. Where a command needs customisation, the placeholder is `<ANGLE-BRACKETS>`.
-- Verification is always given — never trust a config change until you've confirmed the new behaviour.
+- Each control in HARDENING.md has four parts: What, Why, How, and Verify.
+- Code blocks are ready to copy. A value you must replace is written in angle brackets, like `<SSH-PORT>`.
+- Every change has a verify step. Do not trust a setting until you have seen the new behaviour.
+- Writing style: short, plain sentences. No long dashes. Bold text only where it is really needed. Paragraphs are not hard-wrapped.
 
-## Contributing back to your own infra
+## Keep the audit log private
 
-This repo is meant to be a starting point. Fork it for your own use:
-- Add controls specific to services you run (e.g. mail server hardening, database hardening).
-- Tune the SSH crypto allowlist if you have legacy clients to support.
-- Add provider-specific recovery notes (AWS SSM, Hetzner Rescue System, etc.).
+`scripts/audit.sh` writes a log that lists open ports, firewall rules, who can log in, and where keys are stored. That is useful to an attacker. The `.gitignore` in this repo keeps those logs out of git. Do not paste one into a public issue or chat.
+
+## Making it your own
+
+This repo is a starting point. Fork it and adjust it:
+
+- Add controls for the services you run, such as a mail server or a database.
+- Add recovery notes for your provider.
+- Loosen the SSH algorithm lists if you must support old clients.
