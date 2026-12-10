@@ -212,7 +212,7 @@ else echo "(apparmor tools not installed; kernel support: $(cat /sys/module/appa
 
 sec "SYSCTL (values that should be set; see HARDENING.md 8.3 to 8.5)"
 sysctl net.ipv4.tcp_syncookies net.ipv4.conf.all.rp_filter \
-  net.ipv4.conf.all.accept_source_route net.ipv4.conf.all.accept_redirects \
+  net.ipv4.conf.all.accept_source_route net.ipv6.conf.all.accept_source_route net.ipv4.conf.all.accept_redirects \
   net.ipv6.conf.all.accept_redirects net.ipv4.conf.all.send_redirects net.ipv4.conf.all.log_martians \
   net.ipv4.icmp_echo_ignore_broadcasts \
   fs.protected_hardlinks fs.protected_symlinks fs.protected_fifos fs.protected_regular fs.suid_dumpable \
