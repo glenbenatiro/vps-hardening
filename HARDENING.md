@@ -71,6 +71,15 @@ Checklist:
 - [ ] You know a user name and password that work on the console. The console does not accept SSH keys. Your sudo user needs a strong password for this (section 3.1).
 - [ ] You keep at least two SSH sessions open while you change the SSH config: one to make the change, and one as a safety net.
 - [ ] You run `sudo sshd -t` before every SSH restart. It checks the config for errors.
+- [ ] For a change that could cut you off, you schedule an automatic undo before you apply it, and cancel it only after a login from a new terminal works. If nothing logs in, the old settings come back by themselves. The undo uses the same apply command as the change (section 5.3). If the file is new, the undo removes it instead of copying it back. A timer like this does not survive a reboot.
+  ```bash
+  sudo cp -a /etc/ssh/sshd_config.d/00-hardening.conf /root/00-hardening.conf.before
+  sudo systemd-run --unit=ssh-undo --on-active=15min /bin/sh -c \
+    'cp -a /root/00-hardening.conf.before /etc/ssh/sshd_config.d/00-hardening.conf && sshd -t && systemctl restart ssh'
+  systemctl list-timers ssh-undo.timer    # shows when it fires
+  # Make the change and apply it. Then, after a login from a NEW terminal works:
+  sudo systemctl stop ssh-undo.timer
+  ```
 - [ ] You have a backup of the files you are about to change:
   ```bash
   sudo cp -a /etc/ssh /root/etc-ssh.bak.$(date +%F)
@@ -670,7 +679,7 @@ The simplest way is at the edge firewall: do not allow the SSH port there at all
 
 What: `MaxAuthTries` limits how many times one connection may try to log in. `LoginGraceTime` limits how long it may take.
 
-Why: The defaults are 6 tries and 2 minutes. Lower values give an attacker less room, and free up stuck connections sooner.
+Why: The defaults are 6 tries and 2 minutes. Lower values give an attacker less room, and free up stuck connections sooner. With a second factor (section 6), the whole login must finish within `LoginGraceTime`, typing the code included.
 
 How: Add to `/etc/ssh/sshd_config.d/00-hardening.conf`:
 
@@ -739,6 +748,8 @@ sudo sshd -T | grep -iE 'x11forwarding|allowagentforwarding|allowtcpforwarding'
 ```
 
 If you reach internal services through a tunnel, for example `ssh -L 5432:127.0.0.1:5432 <SERVER>` for a database, keep `AllowTcpForwarding yes`.
+
+Agent forwarding is what lets git on the server use a key from your own computer. If you still use git over SSH that way, `AllowAgentForwarding no` breaks it. Move those remotes to HTTPS first (on GitHub, `gh auth setup-git` sets that up), then turn it off.
 
 ### 7.5 Modern encryption only
 
@@ -908,7 +919,7 @@ Things to decide:
 - The reboot. A new kernel does nothing until the server reboots. With `Automatic-Reboot-WithUsers "true"`, the server reboots at the set time even while you are logged in, and anything running in `tmux` or `screen` stops. With `"false"`, it waits until nobody is logged in. A `tmux` session that is left open counts as logged in, so on a server you work on every day the reboot may never happen. If you choose `"false"`, check `/var/run/reboot-required` every week and reboot by hand.
 - The time. `04:00` is in the server's own time zone, which is often not yours. Check with `timedatectl`.
 - What it does not cover. It updates packages from the system's own sources, plus the ones you listed. It does not move you to a new release of the operating system, and it does not update container images (section 10.5).
-- On Ubuntu, Ubuntu Pro adds kernel patches that apply without a reboot (Livepatch) and security updates for more packages. It is free for personal use on up to five machines, and paid for business use. Check with `pro status`.
+- On Ubuntu, Ubuntu Pro adds kernel patches that apply without a reboot (Livepatch) and security updates for more packages. It is free for personal use on up to five machines, and paid for business use. Check with `pro status`. To attach without the token showing on the command line or in shell history, put it in a file that only root can read, as one line `token: <TOKEN>`, run `sudo pro attach --attach-config <FILE>`, and delete the file afterwards.
 
 Verify:
 
@@ -986,7 +997,8 @@ Verify:
 
 ```bash
 sysctl net.ipv4.tcp_syncookies net.ipv4.conf.all.rp_filter net.ipv4.conf.all.send_redirects \
-  net.ipv4.conf.all.log_martians net.ipv4.conf.all.accept_redirects net.ipv4.conf.all.accept_source_route
+  net.ipv4.conf.all.log_martians net.ipv4.conf.all.accept_redirects net.ipv4.conf.all.accept_source_route \
+  net.ipv6.conf.all.accept_source_route
 ```
 
 Check again after the next reboot. Settings that another tool resets are easy to miss.
@@ -1212,7 +1224,7 @@ echo '/swapfile none swap sw 0 0' | sudo tee -a /etc/fstab
 
 Raspberry Pi OS manages its own swap. Leave it as it is.
 
-Optional: zswap compresses memory pages before they go to the swap file, which makes swapping much faster. It needs a swap file to work. Turn it on with kernel options in `/etc/default/grub` (`zswap.enabled=1 zswap.compressor=zstd`), then run `sudo update-grub` and reboot. On kernels before 6.18 you can also choose the memory pool with `zswap.zpool=zsmalloc`. From 6.18 that option is gone, and the kernel always uses that pool.
+Optional: zswap compresses memory pages before they go to the swap file, which makes swapping much faster. It needs a swap file to work. Turn it on with kernel options in `/etc/default/grub` (`zswap.enabled=1 zswap.compressor=zstd`), then run `sudo update-grub` and reboot. On many cloud images a file in `/etc/default/grub.d/` (for example `50-cloudimg-settings.cfg`) sets `GRUB_CMDLINE_LINUX_DEFAULT` again and wins over `/etc/default/grub`, so options put only in the main file never take effect. There, put them in a file that sorts later, such as `/etc/default/grub.d/99-zswap.cfg` with the line `GRUB_CMDLINE_LINUX_DEFAULT="$GRUB_CMDLINE_LINUX_DEFAULT zswap.enabled=1 zswap.compressor=zstd"`. After `sudo update-grub`, check that the options are in `/boot/grub/grub.cfg`, and after the reboot that they are in `/proc/cmdline`. On kernels before 6.18 you can also choose the memory pool with `zswap.zpool=zsmalloc`. From 6.18 that option is gone, and the kernel always uses that pool.
 
 How eagerly to swap (`vm.swappiness`) depends on the work:
 
@@ -1924,7 +1936,7 @@ services:
     cap_drop: ["ALL"]                  # then add back only what the app needs
 ```
 
-- Do not mount the Docker socket into a container. A container that can talk to `/var/run/docker.sock` controls Docker, and so the host. Mounting it read-only does not help. A reverse proxy that finds its routes through Docker needs some access. Give it that access through a socket proxy that allows only read requests, or configure its routes in files.
+- Do not mount the Docker socket into a container. A container that can talk to `/var/run/docker.sock` controls Docker, and so the host. Mounting it read-only does not help. A reverse proxy that finds its routes through Docker needs some access. Give it that access through a socket proxy that allows only read requests, or configure its routes in files. A read-only proxy still answers container inspect requests, which a reverse proxy needs, and those answers include each container's environment values (section 8.8).
 - Limit log size, or container logs will fill the disk. In `/etc/docker/daemon.json`:
   ```json
   { "log-driver": "json-file", "log-opts": { "max-size": "10m", "max-file": "3" } }
