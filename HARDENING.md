@@ -1,76 +1,78 @@
 # VPS Hardening Playbook
 
-> A reference + executable playbook for hardening a Debian/Ubuntu VPS aimed at small-team or personal use. Each control is structured **What → Why → How → Verify** so it's equally usable as a reading reference and as an LLM-driven runbook.
+A step-by-step playbook for hardening a Linux server that one person or a small team looks after. Each control has four parts: What it is, Why it helps, How to apply it, and how to Verify it. You can read it as a reference or follow it as a runbook.
 
-**Tested on:** Ubuntu 24.04 LTS on Contabo. Mostly portable to Debian 12+, Ubuntu 22.04+, and any cloud provider (Hetzner, DigitalOcean, AWS Lightsail, etc.). Where commands diverge for non-Debian distros, it's noted inline.
+Works on: Debian 12 and later, Ubuntu 22.04 and later, and Raspberry Pi OS. Most testing was on Ubuntu 24.04 LTS. It fits a VPS from any provider and a server you keep at home. Section 13 lists what differs between systems and providers.
 
-**Out of scope:** enterprise compliance regimes (CIS Level 2, STIG, PCI-DSS), HIDS at scale (Wazuh, OSSEC), centralised log shipping (ELK/Loki), and rootless container migrations. Those are useful at larger scale; this playbook is calibrated for "a few VPS instances I personally administer."
+Not covered: formal compliance programs (CIS Level 2, STIG, PCI DSS), central log collection, Kubernetes, rootless containers, and Red Hat family systems. Those matter at a larger scale. This playbook is sized for a few servers that you manage yourself.
 
----
+## Contents
 
-## Table of contents
+0. [Scope and threat model](#0-scope-and-threat-model)
+1. [Before you start](#1-before-you-start)
+2. [The layers](#2-the-layers)
+3. [Phase 1: Foundation](#3-phase-1-foundation)
+4. [Phase 2: Network perimeter](#4-phase-2-network-perimeter)
+5. [Phase 3: SSH hardening](#5-phase-3-ssh-hardening)
+6. [Phase 4: A second factor for SSH](#6-phase-4-a-second-factor-for-ssh)
+7. [Phase 5: Lock down access](#7-phase-5-lock-down-access)
+8. [Phase 6: OS and kernel hardening](#8-phase-6-os-and-kernel-hardening)
+9. [Phase 7: Detection and monitoring](#9-phase-7-detection-and-monitoring)
+10. [Phase 8: Docker](#10-phase-8-docker)
+11. [Verification checklist](#11-verification-checklist)
+12. [Recovery: if you lock yourself out](#12-recovery-if-you-lock-yourself-out)
+13. [Differences between systems and providers](#13-differences-between-systems-and-providers)
+14. [References](#14-references)
 
-0. [Scope, audience, threat model](#0-scope-audience-threat-model)
-1. [Pre-flight — read before touching anything](#1-pre-flight--read-before-touching-anything)
-2. [The layered-defence model](#2-the-layered-defence-model)
-3. [Phase 1 — Foundation](#3-phase-1--foundation)
-4. [Phase 2 — Network perimeter](#4-phase-2--network-perimeter)
-5. [Phase 3 — SSH hardening](#5-phase-3--ssh-hardening)
-6. [Phase 4 — Two-factor authentication (TOTP)](#6-phase-4--two-factor-authentication-totp)
-7. [Phase 5 — Lock down access](#7-phase-5--lock-down-access)
-8. [Phase 6 — OS / kernel hardening](#8-phase-6--os--kernel-hardening)
-9. [Phase 7 — Intrusion detection & monitoring](#9-phase-7--intrusion-detection--monitoring)
-10. [Phase 8 — Container hardening (Docker)](#10-phase-8--container-hardening-docker)
-11. [Post-hardening verification checklist](#11-post-hardening-verification-checklist)
-12. [Recovery: what to do if you lock yourself out](#12-recovery-what-to-do-if-you-lock-yourself-out)
-13. [References](#13-references)
+## 0. Scope and threat model
 
----
+### Who this is for
 
-## 0. Scope, audience, threat model
+You run one to ten servers for personal projects, a small business, or client work. You log in over SSH from a known set of devices. Ideally you reach the servers over a private network such as Tailscale or WireGuard.
 
-### Audience
+### What we defend against
 
-You: solo dev / small-team running 1–10 VPS instances for personal projects, side-business infra, hobby services. You SSH from a known set of devices, ideally over a private overlay network (Tailscale / WireGuard / ZeroTier).
-
-### Threat model — what we're defending against
-
-| Threat | Likelihood | This playbook's answer |
+| Threat | How likely | What this playbook does about it |
 |---|---|---|
-| Drive-by SSH brute-force from random IPs | **Very high** (constant on any public IP) | Tailscale + UFW interface-scoping makes sshd invisible publicly; key-only auth + TOTP makes it unbreakable even if exposed |
-| Public-facing service vulns (n8n, web app, etc.) being exploited | High | TLS via Traefik, narrow firewall, AppArmor, regular patching |
-| Account compromise via leaked SSH key | Medium | TOTP second factor; key passphrase |
-| Supply-chain compromise of a dependency / package | Medium | unattended-upgrades, debsums, AppArmor confinement |
-| Insider misuse (rare for solo) | Low | use_pty in sudoers, audit logs |
-| Physical access / cloud-provider compromise | Low | Out of scope — full-disk-encryption helps but most VPS don't expose it |
+| Automated SSH login attempts from random addresses | Very high. It never stops on a public address. | SSH is not reachable from the public internet. It needs a key, so guessing passwords cannot work. |
+| A bug in a public service (a web app, n8n, WordPress) being exploited | High | Only the reverse proxy is public. Updates install themselves. Containers are confined. Admin pages are not public. |
+| A stolen SSH key | Medium | A passphrase on the key, a second factor, and a private network. |
+| A bad or hijacked software package (a supply-chain attack) | Medium | Narrow tokens, no build tools on production where possible, install scripts turned off, and pinned versions. |
+| Misuse by someone who has access | Low | sudo logging and one key per person and device. |
+| Physical access, or a breach at the provider | Low | Out of scope. |
 
 ### What "good enough" looks like
 
-Five layers of defence such that **any single failure is recoverable**:
+Five layers, so that one failure does not expose the whole server:
 
-1. Network reachability (Tailscale + cloud-provider FW)
-2. Host firewall (UFW)
-3. SSH access (keys + TOTP + custom port + AllowUsers)
-4. OS hardening (sysctl, AppArmor, patching)
-5. Application/container isolation (AppArmor profiles, no exposed Docker socket)
+1. Network reach: an edge firewall and a private network.
+2. Host firewall: UFW, plus the DOCKER-USER rules for containers.
+3. SSH: keys, an optional second factor, a non-default port, and a list of allowed users.
+4. The operating system: automatic updates, AppArmor, and kernel settings.
+5. Applications: containers with limits, no exposed Docker socket, and narrow credentials.
 
-If you've done all five, an attacker needs to compromise multiple independent layers to get in.
+An attacker then has to get through several separate layers.
 
----
+## 1. Before you start
 
-## 1. Pre-flight — read before touching anything
+Before you change SSH or the firewall, make sure you have another way in. A locked-out server can be rescued, but only if the rescue path already works.
 
-**Before you change SSH or firewall settings, ensure you have a recovery path.** A locked-out VPS is salvageable, but it's stressful.
+### Your rescue path
 
-### Recovery checklist
+| Where the server runs | Rescue path |
+|---|---|
+| A VPS | The provider's web console (it works like a screen and keyboard plugged into the server), or the provider's rescue system. Section 13 lists the name for each provider. |
+| At home (for example a Raspberry Pi) | A keyboard and screen. Or shut it down, put the disk or SD card into another computer, and fix the files there. |
 
-- [ ] You can reach the **cloud-provider web console** (Contabo VPS Control, AWS Console, Hetzner Robot, etc.) and have logged in once recently.
-- [ ] You know the password for that console account.
-- [ ] You know the **root password** OR have console-mounted recovery (Contabo: Web Console; AWS: SSM Session Manager / EC2 Instance Connect).
-- [ ] You have **at least two open SSH sessions** when changing sshd config — one to apply changes, one as a safety net. The custom-port step (§5.3) requires a third to test the new port while keeping both existing sessions open.
-- [ ] You've run `sudo sshd -t` to validate config syntax **before** restarting sshd.
-- [ ] Backup `/etc/ssh/`, `/etc/sudoers`, `/etc/sudoers.d/`, and `/etc/pam.d/sshd`:
-  ```
+Checklist:
+
+- [ ] You can log in to the provider's control panel, and that account has a strong password and two-factor authentication.
+- [ ] You have opened the web console once and seen a login prompt.
+- [ ] You know a user name and password that work on the console. The console does not accept SSH keys. Your sudo user needs a strong password for this (section 3.1).
+- [ ] You keep at least two SSH sessions open while you change the SSH config: one to make the change, and one as a safety net.
+- [ ] You run `sudo sshd -t` before every SSH restart. It checks the config for errors.
+- [ ] You have a backup of the files you are about to change:
+  ```bash
   sudo cp -a /etc/ssh /root/etc-ssh.bak.$(date +%F)
   sudo cp -a /etc/sudoers /etc/sudoers.d /root/sudoers.bak.$(date +%F)
   sudo cp -a /etc/pam.d/sshd /root/sshd-pam.bak.$(date +%F)
@@ -78,66 +80,56 @@ If you've done all five, an attacker needs to compromise multiple independent la
 
 ### Things that have locked people out
 
-1. Restarting sshd with `Match` blocks in a broken state (config valid syntactically, but Match excludes you).
-2. UFW reset on a remote box without re-allowing SSH.
-3. Setting `AllowUsers someuser` and that user not existing or not having keys.
-4. Binding sshd to an overlay IP (`ListenAddress 100.x.x.x`) on a host where the overlay may not come up.
-   **On socket-activated Ubuntu 24.04 this is less dangerous than it sounds** — the shipped
-   `ssh.socket` sets `FreeBind=yes`, which lets systemd bind an address that does not exist yet,
-   so boot ordering against `tailscaled` is already handled. Verify before relying on it:
-   `systemctl show ssh.socket -p FreeBind`. On a classic (non-socket) sshd, or with `FreeBind=no`,
-   the original warning stands: sshd fails to bind and you lose remote access.
-5. **Overlay node-key expiry.** Tailscale device keys expire (~180 days by default). When the key
-   lapses the host silently drops off the tailnet — and if sshd is bound tailnet-only, or UFW only
-   allows SSH on the overlay interface, that is a *total* lockout with no public port to fall back
-   on. This is the most likely lockout in an overlay-only setup, and it fires months after the
-   change that caused it. **Disable key expiry for servers before binding overlay-only** (§4.2).
-6. Editing `ListenAddress`/`Port` and then running only `systemctl reload ssh` on a socket-activated
-   box — the listener does not change, so you believe a restriction is in force when it is not.
-   Use `daemon-reload` + `restart ssh.socket`, then confirm with `ss -tlnp` (§5.3).
-7. Locking root password before confirming sudo works for the unprivileged user.
+1. Restarting SSH with a `Match` block that is valid but excludes you.
+2. Resetting UFW on a remote server without allowing SSH again.
+3. Setting `AllowUsers someuser` when that user does not exist or has no key.
+4. Requiring a second factor before it is set up. If the SSH config asks for `keyboard-interactive` but no code generator is configured, nobody can log in (section 6).
+5. Binding SSH to a VPN address on a server where the VPN may not come up (section 7.6).
+6. VPN key expiry. Tailscale device keys expire after 180 days by default. When the key expires, the server drops off the private network. If SSH is only reachable over that network, you are locked out, months after the change that caused it. Turn key expiry off for servers (section 4.2).
+7. Changing the SSH port or listen address on Ubuntu and then only reloading SSH. On Ubuntu the listening socket belongs to systemd, so the old port stays open and the new one never opens (section 5.3).
+8. Locking the root password before checking that sudo works for your own user, or when your own user has no password for the console.
 
-The phase sequence below is designed specifically to avoid all of these.
+The phases below are ordered to avoid all of these.
 
----
-
-## 2. The layered-defence model
+## 2. The layers
 
 ```mermaid
 flowchart TD
-    I([Public Internet]) --> CF["Cloud-provider firewall\n(Layer 0 — if available)"]
-    CF --> UFW["UFW host firewall\ndefault deny incoming\n(Layer 1)"]
-    UFW --> P80["Port 80 / 443\n→ Traefik reverse proxy"]
-    UFW --> TS["Tailscale tailnet\n→ SSH · Adminer · internal admin"]
-    UFW --> DROP["All other ports\nDROP"]
-    P80 --> APPS["Web apps / services"]
-    TS --> SSH["SSH\nkeys + TOTP + custom port\n(Layers 2–3)"]
-
-    subgraph HOST["Layers 4–5 — AppArmor · sysctl · unattended-upgrades wrap all processes below"]
-        APPS
+    NET([Public internet]) --> EDGE["Edge firewall<br/>provider firewall or home router"]
+    VPN([Private network<br/>Tailscale or WireGuard]) --> UFW
+    EDGE --> UFW["Host firewall, UFW<br/>guards services on the host"]
+    EDGE --> DU["DOCKER-USER rules<br/>guard published container ports"]
+    UFW --> SSH["SSH<br/>key, optional second factor"]
+    DU --> PROXY["Reverse proxy<br/>ports 80 and 443"]
+    PROXY --> APPS["Apps in containers"]
+    subgraph HOST["On the host: automatic updates, AppArmor, kernel settings"]
         SSH
-        APPS --> DK["Docker containers\nno exposed socket\n(Layer 5)"]
-        SSH --> DK
+        PROXY
+        APPS
     end
 ```
 
-The principle: **no single misconfiguration should expose the whole box.**
+Two things in this picture surprise people:
 
----
+- UFW does not filter ports that Docker publishes. Container traffic takes a different path through the firewall. Section 10.12 explains this and closes the gap.
+- The edge firewall sits outside the server, so nothing on the server can bypass it. It is the safety net for mistakes made on the host.
 
-## 3. Phase 1 — Foundation
+The principle: no single mistake should expose the whole server.
 
-*Do this first. You're still logged in as root from the cloud-provider console or initial SSH on port 22.*
+## 3. Phase 1: Foundation
 
-### 3.1 Create a non-root sudo user
+Do this first. You are logged in as root, through the provider's console or the first SSH login.
 
-**What:** An unprivileged user account that escalates to root via sudo when needed.
+### 3.1 Create a sudo user
 
-**Why it protects:** Forces an extra authentication step for privileged actions. Attackers know "root" is a valid username on every Linux box — a named user is one more layer to defeat. Cleaner audit trail too.
+What: A normal user account that becomes root through `sudo` when needed.
 
-**How (as root):**
+Why: Every Linux server has a user called root, so attackers always try it. A named user is one more thing they must guess. sudo also records who ran what.
+
+How (as root):
+
 ```bash
-adduser <YOUR-USERNAME>
+adduser <YOUR-USERNAME>          # asks for a password. Use a strong one and store it in a password manager.
 usermod -aG sudo <YOUR-USERNAME>
 mkdir -p /home/<YOUR-USERNAME>/.ssh
 cp ~/.ssh/authorized_keys /home/<YOUR-USERNAME>/.ssh/
@@ -146,645 +138,606 @@ chmod 700 /home/<YOUR-USERNAME>/.ssh
 chmod 600 /home/<YOUR-USERNAME>/.ssh/authorized_keys
 ```
 
-**Verify:**
+The password is not used for SSH. It is used for `sudo` and for the provider's web console, which is your rescue path.
+
+On Raspberry Pi OS the first user already exists and may use sudo without a password. Section 8.7 changes that.
+
+Verify:
+
 ```bash
-# From a second terminal, test login as the new user before continuing:
-ssh <YOUR-USERNAME>@vps
-sudo -v     # confirm sudo works
+# From a second terminal, before you close the root session:
+ssh <YOUR-USERNAME>@<SERVER>
+sudo -v     # asks for your password, then returns with no error
 ```
 
-**Don't close your root session** until you confirm the new user can log in and sudo.
+Do not close the root session until the new user can log in and use sudo.
 
 ### 3.2 No empty passwords
 
-**What:** Ensure no account has an empty password field in `/etc/shadow`.
+What: Make sure no account has an empty password.
 
-**Why it protects:** An empty password = passwordless login wherever PAM accepts password auth. One empty account on a shared system can mean total compromise.
+Why: An empty password is a free login anywhere passwords are accepted.
 
-**Verify:**
+Verify:
+
 ```bash
-sudo awk -F: '$2==""{print "EMPTY:"$1}' /etc/shadow
-# Should output nothing.
+sudo awk -F: '$2==""{print "EMPTY: "$1}' /etc/shadow
+# No output is the good result.
 ```
 
-If any output appears, set a password for that account or lock it: `sudo passwd -l <username>`.
+If an account is listed, set a password for it or lock it: `sudo passwd -l <username>`.
 
-### 3.3 `~/.ssh` permissions
+### 3.3 Permissions on ~/.ssh
 
-**What:** Restrict who can read your SSH keys and config.
+What: Only you may read your SSH keys and config.
 
-**Why it protects:** OpenSSH refuses to use keys or configs that are world/group-readable. Loose permissions also let a co-located user steal your keys.
+Why: OpenSSH refuses keys and configs that other users can read. Loose permissions also let another user on the server copy your keys.
 
-**How:**
+How:
+
 ```bash
 chmod 700 ~/.ssh
 chmod 600 ~/.ssh/authorized_keys ~/.ssh/id_* ~/.ssh/config 2>/dev/null
 chmod 644 ~/.ssh/*.pub ~/.ssh/known_hosts 2>/dev/null
 ```
 
-**Verify:**
+Verify:
+
 ```bash
 ls -la ~/.ssh
-# Directory:                          drwx------
-# Private keys / config / auth_keys: -rw-------
+# The folder shows drwx------ and private keys, config, and authorized_keys show -rw-------
 ```
 
----
+## 4. Phase 2: Network perimeter
 
-## 4. Phase 2 — Network perimeter
+Set up the outer layers before you harden SSH. The SSH changes then happen behind a firewall.
 
-*Set up your outer layers before hardening SSH. SSH changes then happen inside a protected network.*
+### 4.1 Edge firewall (provider firewall or home router)
 
-### 4.1 Cloud-provider firewall (if available)
+What: A firewall that filters traffic before it reaches your server. On a VPS it is a feature in the provider's control panel. At home it is your router.
 
-**What:** A firewall enforced by the cloud provider before traffic reaches your VM.
+Why: It works even when the host firewall is off, wrong, or not started yet. It also sits outside the server, so Docker cannot bypass it. A container published on every address writes its own firewall rules and slips past UFW (section 10.3). Those rules live on the server. The edge firewall filters before the traffic gets there. A default-deny edge firewall is the one layer that reliably catches a port opened by mistake.
 
-**Why it protects:** Defence in depth — even if your host firewall is misconfigured or off, traffic is blocked at the provider edge. Especially valuable during boot (host firewall isn't up yet). **The killer feature: it sits *upstream* of the VM, so — unlike UFW — Docker cannot bypass it.** A container published to `0.0.0.0` writes its own iptables rules that slip under UFW (§10.3), but those rules live *inside* the box; the provider edge filters before traffic ever reaches them. So a default-deny cloud firewall is the one layer that reliably contains an accidental `0.0.0.0` Docker publish.
+How: Find the firewall feature of your provider. Section 13 has a table. Then allow only what you need. A typical small server:
 
-**How:**
-- AWS: Security Groups (free, mandatory)
-- GCP: VPC firewall rules
-- Hetzner Cloud: Firewalls (free)
-- DigitalOcean: Cloud Firewalls (free)
-- **Contabo: Cloud Firewall (free, configured in the web panel) — see §4.1.1**
-- Vultr: Firewall Groups
-
-Configure: deny all incoming except 80, 443, and your SSH port. For private overlay setups, even SSH can be blocked at the provider level (see §4.1.1 and §7.1).
-
-**Verify:** From a non-allowed network, attempt to connect to the VPS. Should time out at the provider edge before reaching the host. Verify from a *genuinely external* vantage point, not the box itself — a box cannot reliably test its own external reachability (see §11).
-
-#### 4.1.1 Contabo Cloud Firewall (worked example)
-
-Contabo now ships a free **Cloud Firewall**, configured in the customer panel (not on the box). *Older guides — including earlier versions of this one — said "Contabo has no provider firewall"; that is out of date.* It's stateful and **default-deny inbound**; you build a rule set and attach it to the VPS. A typical small-server rule set:
-
-| Action | Proto | Port | Source | Why |
+| Action | Protocol | Port | Source | Why |
 |---|---|---|---|---|
-| Allow | TCP | 80 | Any (v4+v6) | ACME http-01 cert renewal + http→https redirect |
-| Allow | TCP | 443 | Any (v4+v6) | HTTPS (reverse-proxy front door) |
-| Allow | TCP | `<SSH-PORT>` | Any *(or your admin IP)* | SSH — **omit this rule to make SSH tailnet-only** (see below) |
-| Allow | UDP | 41641 | Any (v4+v6) | Tailscale's WireGuard transport (only if you use Tailscale) |
-| Allow | ICMP | — | Any (v4+v6) | ping + IPv6 path-MTU discovery |
-| **Drop** | Any | Any | Any | default-deny — put last |
+| Allow | TCP | 80 | Any, IPv4 and IPv6 | Redirect to HTTPS, and certificate renewal over HTTP |
+| Allow | TCP | 443 | Any, IPv4 and IPv6 | HTTPS, the front door of the reverse proxy |
+| Allow | TCP | `<SSH-PORT>` | Your own address, or nothing | SSH. Leave this rule out to make SSH reachable over the private network only. |
+| Allow | UDP | 41641 | Any, IPv4 and IPv6 | Optional. Lets Tailscale make direct connections. Without it Tailscale still works through its relay servers, only slower. |
+| Allow | ICMP | | Any, IPv4 and IPv6 | Ping, and messages IPv6 needs to size packets |
+| Drop | Any | Any | Any | Everything else. Put it last. |
 
-- **Sources: use "Any" (both IPv4 *and* IPv6).** A box with a public IPv6 serves on it, so an IPv4-only rule silently half-breaks reachability — and ICMPv6 is required for IPv6 path-MTU discovery, so scope ICMP to "Any" too.
-- **Leave outbound unrestricted** (Contabo's default). Egress is what lets Tailscale reach its control plane / DERP relays, ACME reach Let's Encrypt, and apt fetch updates. Lock it down only if you know exactly what the box calls out to.
-- **Tailnet-only SSH, the easy way:** just *don't* add the `<SSH-PORT>` rule. With Tailscale's UDP 41641 allowed, SSH still reaches you over the tunnel (it surfaces on `tailscale0` from inside, never as public TCP), but the public internet can't touch the SSH port at all. This is the cloud-firewall equivalent of §7.1 and avoids the boot-order lockout risk of §7.6.
-- **This is also your Docker backstop.** Because the edge sits above Docker, any container port you didn't explicitly allow here is unreachable from the internet even if it's published to `0.0.0.0` (§10.3). Keep 127.0.0.1 binding as the primary control and treat the firewall as the automatic safety net.
-- **Fronting the origin with a CDN?** If your public sites sit behind Cloudflare (or another proxy), tighten the 80/443 `Source` from "Any" to the CDN's published IP ranges, so nobody can reach your origin directly by IP — and note that with DNS-01 certificates you no longer need port 80 open at all. See §10.8 (origin lockdown) and §10.9 (DNS-01).
+Notes:
 
-### 4.2 Private overlay network (Tailscale)
+- Write rules for both IPv4 and IPv6. If the server has a public IPv6 address, an IPv4-only rule leaves the IPv6 side open or closed by accident.
+- Leave outgoing traffic open unless you know every address the server calls. The server needs it for updates, certificates, and the private network.
+- To make SSH private, do not add the SSH rule at all. SSH then arrives only through the VPN tunnel. This is the simplest way to take SSH off the internet. It needs no change on the server, so it cannot break at boot.
+- This is also the safety net for Docker. A container port you did not allow here cannot be reached from the internet, even if it is published on every address.
+- Some provider firewalls do nothing until they hold at least one rule or are attached to the server. After you set it up, test from outside (section 11).
+- If your sites sit behind a CDN such as Cloudflare, change the source of the 80 and 443 rules to the CDN's address ranges (section 10.8).
 
-**What:** A point-to-point encrypted mesh that gives your devices private IPs (e.g. `100.x.x.x`) regardless of physical network.
+At home: your router is the edge firewall. Do not forward ports to the server unless a service must be public. Never forward the SSH port. Use the private network in section 4.2. Check that the router's IPv6 firewall blocks incoming connections. Many home connections give every device a public IPv6 address.
 
-**Why it protects:**
-- SSH and admin services can be reachable **only over the overlay** — public attackers can't even establish a TCP connection to them.
-- Roaming-friendly: you reach your VPS the same way from home, office, and mobile.
-- Identity-based access (each device has its own auth key).
+Verify: From a network that is not your own, try to connect to a port you did not allow. It should time out. Do not test from the server itself. A server cannot test its own outside reach (section 11).
 
-**How:**
+### 4.2 Private network (Tailscale)
+
+What: A private, encrypted network between your devices. Each device gets a private address (for Tailscale, one that starts with `100.`), wherever it is. WireGuard and ZeroTier do the same job. This playbook uses Tailscale in its examples.
+
+Why:
+
+- SSH and admin pages can be reachable only over the private network. A stranger cannot even open a connection to them.
+- You reach the server the same way from home, the office, and your phone.
+- Each device has its own identity. You can remove one device without touching the others.
+
+How:
+
 ```bash
-# On the VPS
+# On the server
 curl -fsSL https://tailscale.com/install.sh | sh
 sudo tailscale up
-# You'll get a URL — authenticate the device against your Tailscale account.
+# Open the link it prints, and sign in.
 
-# Ensure tailscaled starts automatically on boot:
-sudo systemctl enable tailscaled
+sudo systemctl enable tailscaled        # start at boot
+sudo tailscale set --auto-update        # keep Tailscale itself patched
 ```
 
-**Verify:**
+Then do these three things in the Tailscale admin console. They matter as much as the install.
+
+1. Turn off key expiry for servers. Device keys expire after 180 days by default. A laptop just asks you to sign in again. A server that you reach only over Tailscale drops off the network and locks you out. In the console: Machines, the server's menu, Disable key expiry. The cleaner way is to give servers a tag (for example `tag:server`). A tagged device has key expiry off by default and is not tied to one person's account.
+2. Write access rules. A new Tailscale network lets every device reach every port on every other device. One infected laptop or phone can then reach every server. Replace the default policy with rules that say which devices may reach which servers and ports.
+3. Protect the account. The Tailscale account is now the key to all your servers. Use a strong sign-in with two-factor authentication, and remove devices you no longer use.
+
+Verify:
+
 ```bash
 tailscale status
-tailscale ip -4               # e.g. 100.x.x.x
-systemctl is-enabled tailscaled   # must be "enabled" — critical for §7.6
+tailscale ip -4                          # the server's private address
+systemctl is-enabled tailscaled          # enabled
+tailscale status --peers=false --json | grep -i '"KeyExpiry"' || echo "key expiry is off"
+tailscale funnel status                  # "No serve config" is the good result
 ```
 
-From a tailnet peer (your laptop), ping the VPS by its tailscale name: `ping vps-myhost`.
+From another device on the private network, ping the server by its Tailscale name.
 
-**Disable node-key expiry on servers — do this BEFORE §7.1 or §7.6.**
+Notes:
 
-Tailscale device keys expire (~180 days by default). On a laptop that just means
-re-authenticating. On a headless server whose *only* SSH path is the tailnet, expiry silently
-drops the host off the network and locks you out completely — months after you set it up, with
-no obvious connection to the change that caused it.
+- `tailscale funnel` publishes a local service to the whole internet. `tailscale serve` shares it inside your private network only. Check both after any experiment: `tailscale serve status` and `tailscale funnel status`.
+- Tailscale depends on its coordination service. If Tailscale stops working on the server and SSH is reachable only through it, you need the provider's console. Check that the console works before you need it.
 
-```bash
-# Check this host's expiry (null / "None" = disabled, which is what you want on a server)
-tailscale status --json | grep -i keyexpiry
+### 4.3 Host firewall (UFW)
 
-# Check every device at once — catches peers that have already lapsed
-tailscale status   # look for "offline, last seen ..." on hosts you expect to be up
-```
+What: UFW is a simple front end for the Linux firewall. It denies incoming traffic by default and allows outgoing traffic.
 
-Disable it in the admin console: **login.tailscale.com → Machines → `<HOST>` → ⋯ →
-*Disable key expiry***. There is no CLI equivalent; it is a control-plane setting.
+Why: It stops a service on the host that listens on a public address by mistake, such as a forgotten development server. It does not cover ports that Docker publishes. Those need section 10.3 and section 10.12.
 
-Re-verify afterwards — `KeyExpiry` should come back null:
-```bash
-tailscale status --json | grep -i keyexpiry
-```
+How:
 
-> The local daemon reports what it has synced from the control plane. If the value has not
-> changed, confirm in the admin console rather than assuming propagation lag.
-
-**Caveats:**
-- Tailscale relies on its control plane. If Tailscale goes down on the VPS and SSH is bound only to the tailnet IP (§7.6), you need the cloud console to recover.
-- **Confirm your provider's out-of-band console works before you need it.** A web/VNC console is the
-  only recovery path once SSH is overlay-only. Many providers let you disable it — which is good
-  hygiene, since it bypasses SSH entirely — but then verify you can re-enable it on demand, and
-  that the account protecting it has MFA.
-- Free tier: up to 100 devices — more than enough for personal/small-team.
-
-### 4.3 UFW — host firewall
-
-**What:** UFW (Uncomplicated Firewall) wraps `iptables`/`nftables`. Default-deny incoming, default-allow outgoing.
-
-**Why it protects:** Stops any service that accidentally listens on a public interface (forgotten dev daemon, misconfigured Docker port) from being reachable from the internet.
-
-**How:**
 ```bash
 sudo apt install ufw
 sudo ufw default deny incoming
 sudo ufw default allow outgoing
-sudo ufw default deny routed       # don't route Docker traffic by default
+sudo ufw default deny routed       # do not forward traffic for other machines
 
-# Allow web traffic
+# Only if a web server runs directly on the host. A reverse proxy in Docker does not use these rules.
 sudo ufw allow 80/tcp
 sudo ufw allow 443/tcp
 
-# Allow SSH on port 22 for now — you'll move to a custom port in Phase 3 (§5.3)
+# SSH on port 22 for now. Section 5.3 moves it, and section 7.1 narrows it.
 sudo ufw allow 22/tcp
 
 sudo ufw logging medium
 sudo ufw enable
 ```
 
-**Verify:**
+Verify:
+
 ```bash
 sudo ufw status verbose
 # Status: active
 # Default: deny (incoming), allow (outgoing), deny (routed)
-# 22/tcp   ALLOW IN   Anywhere
-# 80/tcp   ALLOW IN   Anywhere
-# 443/tcp  ALLOW IN   Anywhere
 ```
 
-**Note:** You'll narrow the SSH rule to the Tailscale interface in Phase 5 (§7.1) once SSH is on its custom port and Tailscale is confirmed stable.
+### 4.4 Auditing a server that is already running: explain every open port
 
-### 4.4 Auditing an already-running box — justify every open port
+What: On a new server you build the firewall from nothing. On a server that has run for a while, firewall rules and services have piled up: old experiments, software that opened a port when it was installed, a remote-desktop tool you forgot. Before you trust the perimeter, list what is really open and give a reason for each item.
 
-**What:** On a fresh server you *build* the firewall from nothing. On a box
-that's been running for a while, the firewall and the set of listening daemons
-have accreted over time — old experiments, software that auto-opened a port on
-install, a remote-desktop tool you forgot about. Before trusting the perimeter,
-**enumerate what's actually open and account for each item.**
+Why: Most real exposure is not a missing control. It is a forgotten one. A firewall rule someone added months ago, or a service that listens on every address since install, is an open door nobody remembers.
 
-**Why it protects:** The most common real-world exposure isn't a missing
-control — it's a *forgotten* one. A UFW `ALLOW` rule someone added months ago,
-or a daemon that bound `0.0.0.0` on install, is an open door nobody remembers.
-This step is what turns "UFW is enabled" into "I know exactly what's reachable
-and why."
+How:
 
-**How:**
 ```bash
-# 1. List every public listener (TCP + UDP, IPv4 + IPv6) WITH the owning process
+# 1. Every listener on a public address, TCP and UDP, IPv4 and IPv6, with its process
 sudo ss -tulnp | grep -E '0\.0\.0\.0:|\[::\]:'
 
-# 2. For any port you can't immediately name, trace it to a process/package
-sudo lsof -i :4000                     # what's holding the port
-ps -p <PID> -o pid,ppid,user,cmd       # what it is + who runs it
-sudo ss -tulnp | grep ':4000'          # confirm the bind address
+# 2. For a port you cannot name, find the process
+sudo lsof -i :<PORT>
+ps -p <PID> -o pid,ppid,user,cmd
 
-# 3. List every UFW ALLOW rule and ask "why is this here?"
+# 3. Every UFW rule. For each one ask: why is this here?
 sudo ufw status numbered
-
-# 4. Cross-check: is every ALLOW rule backed by a service you intend to expose,
-#    and is every public listener backed by an ALLOW rule you intend to keep?
 ```
 
-For **each** open port, decide: *keep* (intended public service — e.g. 443),
-*scope down* (bind to localhost/Tailscale, or restrict the UFW rule to your IP),
-or *remove* (stop the service **and** delete the now-orphaned UFW rule). A
-listener with no matching ALLOW rule is harmless-but-confusing; an ALLOW rule
-with no matching service is a hole waiting for the next thing that grabs that
-port.
+For each open port, decide:
 
-**Verify:**
+- Keep. It is a public service you intend to run, such as 443.
+- Narrow. Bind it to `127.0.0.1` or the private network, or limit the rule to your own address.
+- Remove. Stop the service and delete the firewall rule that went with it.
+
+A firewall rule with no service behind it is a hole waiting for the next program that takes that port.
+
+Verify:
+
 ```bash
-# The end state: only the ports you can name out loud are open.
-sudo ss -tulnp | grep -E '0\.0\.0\.0:|\[::\]:'   # e.g. just 22/80/443 + intended
-sudo ufw status numbered                          # every rule maps to a live, intended service
+sudo ss -tulnp | grep -E '0\.0\.0\.0:|\[::\]:'   # only ports you can name
+sudo ufw status numbered                          # every rule matches a service you run on purpose
 ```
 
-> Real example this playbook was distilled from: a `ufw status` showed
-> `4000/tcp`, `4000/udp`, and `5353/udp` open. Tracing them
-> (`ss -tulnp` → `lsof -i :4000`) revealed a NoMachine remote-desktop daemon and
-> avahi/mDNS — neither needed on a headless VPS. They were removed and the rules
-> deleted. Nothing in a from-scratch checklist would have flagged them; only
-> *justifying every existing open port* did.
+Example: on one server, `ufw status` showed ports 4000 (TCP and UDP) and 5353 (UDP) open. Tracing them led to a remote-desktop service and a network-discovery service (avahi). A server with no screen needs neither. Both were removed, with their rules. A from-scratch checklist would not have found them. Explaining every open port did.
 
----
+## 5. Phase 3: SSH hardening
 
-## 5. Phase 3 — SSH hardening
+Keep at least two sessions open, and run `sudo sshd -t` before every restart.
 
-*Harden SSH access. Use at least two open sessions and run `sshd -t` before every restart.*
+### 5.0 Where SSH settings go
 
-### 5.1 SSH key authentication
+Put your settings in one file of your own: `/etc/ssh/sshd_config.d/00-hardening.conf`.
 
-**What:** Authenticate using public-key cryptography instead of passwords.
+The name matters. For each setting, SSH keeps the first value it reads. The files in `sshd_config.d` are read in name order, before the rest of `sshd_config`. A file that starts with `00-` is read first, so nothing else can override it. Cloud images often ship a file named `50-cloud-init.conf` that turns password login on. It beats a file named `99-something.conf`, and password login stays on without any warning.
 
-**Why it protects:** A 256-bit Ed25519 keypair cannot be brute-forced. The private key never leaves your client; the server only ever sees a signature.
+Two rules follow from this:
 
-**How (on your client machine, not the VPS):**
+- Never trust the file you wrote. Always check the value SSH really uses: `sudo sshd -T | grep -i <setting>`.
+- To apply a change: `sudo sshd -t && sudo systemctl restart ssh`. Changes to the port or listen address need one more step on Ubuntu (section 5.3).
+
+### 5.1 SSH keys
+
+What: Log in with a key pair, not a password.
+
+Why: A key cannot be guessed. The private half never leaves your device. The server only sees a signature.
+
+How (on your own computer, not the server):
+
 ```bash
-ssh-keygen -t ed25519 -C "you@laptop"
-# Use a strong PASSPHRASE — protects the key if your laptop is stolen.
-ssh-copy-id -p 22 user@vps
+ssh-keygen -t ed25519 -C "<DEVICE-NAME>"
+# Set a strong passphrase. It protects the key if the computer is stolen.
+ssh-copy-id -p 22 <YOUR-USERNAME>@<SERVER>
 ```
 
-**Verify:**
+Use one key per device, and name each key after its device. When a device is lost you remove that one line from `authorized_keys`.
+
+Verify:
+
 ```bash
-ssh -p 22 user@vps    # should not prompt for a password
+ssh -p 22 <YOUR-USERNAME>@<SERVER>    # logs in without asking for the account password
 ```
 
-### 5.2 Disable password authentication
+### 5.2 Turn off password login
 
-**What:** Tell sshd to refuse password-based logins entirely.
+What: SSH refuses passwords completely.
 
-**Why it protects:** Eliminates brute-force as an attack vector. Even a weak password becomes irrelevant.
+Why: Password guessing can no longer work, even against a weak password.
 
-**How:** Add to `/etc/ssh/sshd_config.d/99-local.conf`:
+How: Add to `/etc/ssh/sshd_config.d/00-hardening.conf`:
+
 ```
 PasswordAuthentication no
 PermitEmptyPasswords no
+KbdInteractiveAuthentication no
 ```
 
-Then validate and restart:
+`KbdInteractiveAuthentication` is a second way to ask for a password. Section 6 turns it back on if you add a second factor.
+
 ```bash
 sudo sshd -t && sudo systemctl restart ssh
 ```
 
-**Verify:**
+Verify:
+
 ```bash
-sudo sshd -T | grep -i passwordauth     # passwordauthentication no
+sudo sshd -T | grep -iE 'passwordauth|kbdinteractive'    # both say no
+ssh -o PreferredAuthentications=password -o PubkeyAuthentication=no -p 22 <YOUR-USERNAME>@<SERVER>
+# Must fail with "Permission denied".
 ```
-Try: `ssh -o PreferredAuthentications=password -p 22 user@vps` — should fail.
 
-> **Trap — cloud-init override:** cloud images (incl. Contabo) ship `/etc/ssh/sshd_config.d/50-cloud-init.conf` containing `PasswordAuthentication yes`. sshd takes the **first** value across the numerically-sorted drop-ins, so `50-cloud-init.conf` **wins over your `99-local.conf`** and password auth silently stays *on*. Fix it at the source and stop cloud-init re-enabling it on the next boot:
-> ```bash
-> sudo sed -i 's/^PasswordAuthentication.*/PasswordAuthentication no/' /etc/ssh/sshd_config.d/50-cloud-init.conf
-> echo 'ssh_pwauth: false' | sudo tee /etc/cloud/cloud.cfg.d/99-disable-ssh-pwauth.cfg
-> sudo systemctl reload ssh
-> ```
-> Always confirm with the *effective* value (`sudo sshd -T | grep -i passwordauth`), never just your own drop-in file.
+The cloud-init trap. On a VPS image, a tool called cloud-init sets up the server on first boot. It can write `PasswordAuthentication yes` into `/etc/ssh/sshd_config.d/50-cloud-init.conf`, and it can do so again if it ever reruns. Your `00-hardening.conf` already wins, because it is read first. Close the source as well, in one of two ways:
 
-### 5.3 Custom SSH port
-
-**What:** Move sshd off port 22.
-
-**Why it protects:** "Security through obscurity" — won't stop a targeted attacker, but eliminates ~99% of automated bot traffic. Cleaner logs are a real operational benefit.
-
-**How:**
-
-**First, check how sshd is started** — this decides *where* the port lives:
 ```bash
-systemctl is-active ssh.socket                     # "active" → socket-activated (Ubuntu 24.04+ often is)
-systemctl show ssh.socket -p DropInPaths --value   # which file actually feeds the socket
+# Option A: tell cloud-init to keep passwords off. The file name must sort LAST, because
+# cloud-init lets later files override earlier ones, and providers ship files like 99-ssh.cfg.
+echo 'ssh_pwauth: false' | sudo tee /etc/cloud/cloud.cfg.d/zz-disable-ssh-pwauth.cfg
+sudo sed -i 's/^PasswordAuthentication.*/PasswordAuthentication no/' /etc/ssh/sshd_config.d/50-cloud-init.conf
+
+# Option B: turn cloud-init off once the server is set up. Do this only if your provider
+# does not use cloud-init on later boots (for example to set up the network after a resize).
+sudo touch /etc/cloud/cloud-init.disabled
 ```
-- `ssh.socket` **inactive** → classic path (edit `sshd_config`), below.
-- `ssh.socket` **active** → the port is owned by the *socket unit*. **Which file feeds that socket decides whether `sshd_config` still matters** — see the two sub-cases below.
 
-> **Two socket-activated sub-cases — check `DropInPaths` before editing anything.**
-> Ubuntu 24.04's `openssh-server` ships `/usr/lib/systemd/system-generators/sshd-socket-generator`,
-> which *reads* `sshd_config` and writes `/run/systemd/generator/ssh.socket.d/addresses.conf`.
->
-> | `DropInPaths` contains | Authoritative source | `sshd -T` trustworthy? |
-> |---|---|---|
-> | only `/run/systemd/generator/…` | **`sshd_config`** — `Port` and `ListenAddress` *do* work | yes |
-> | `/etc/systemd/system/ssh.socket.d/…` | **that manual drop-in** — `sshd_config` is ignored | no |
->
-> `/etc` drop-ins outrank generator output, so the manual method below *creates* the second
-> case. Both are valid — just know which one you're in.
->
-> **In either case, `systemctl reload ssh` will NOT change the listening address.** The
-> generator only re-runs on `daemon-reload`:
-> ```bash
-> sudo systemctl daemon-reload && sudo systemctl restart ssh.socket
-> ```
-> Reloading sshd alone leaves the old listener in place with no error — the classic way to
-> believe you're protected when you aren't. Always confirm with `ss -tlnp` afterwards.
+Check which value cloud-init would apply:
 
-**Classic (sshd_config-controlled) sshd:**
 ```bash
-# 1. Add new UFW rule BEFORE changing the port (otherwise you lock yourself out)
+grep -rs ssh_pwauth /etc/cloud/cloud.cfg /etc/cloud/cloud.cfg.d/    # the last file in name order wins
+```
+
+### 5.3 Move SSH to another port
+
+What: SSH listens on a port other than 22.
+
+Why: This is not real protection. A scan finds the new port. But it removes almost all automated login noise, so the logs stay readable. If SSH is reachable only over the private network, this step is optional.
+
+Pick a port between 1024 and 65535 that no common service uses.
+
+First find out how SSH is started on your system. It decides which commands apply the change.
+
+```bash
+systemctl is-active ssh.socket                       # active means systemd owns the listening port
+systemctl show ssh.socket -p DropInPaths --value     # where the socket gets its port from
+```
+
+| What you see | Meaning | How to apply a port change |
+|---|---|---|
+| `ssh.socket` is inactive | SSH opens its own port. Normal on Debian, Raspberry Pi OS, and Ubuntu 22.04. | `sudo systemctl restart ssh` |
+| `ssh.socket` is active, and `DropInPaths` is empty or under `/run/systemd/generator/` | systemd opens the port and reads it from the SSH config. Normal on Ubuntu 24.04 and 26.04. | `sudo systemctl daemon-reload && sudo systemctl restart ssh.socket` |
+| `DropInPaths` shows a file under `/etc/systemd/system/ssh.socket.d/` | Someone set the port by hand in that file. The `Port` setting in the SSH config is ignored. | Edit that file, then `sudo systemctl daemon-reload && sudo systemctl restart ssh.socket`. Or delete the file to go back to the row above. |
+
+In the two socket cases, `sudo systemctl reload ssh` or `restart ssh` does not change the port. There is no error. The old port just stays open. Always check with `ss` afterwards.
+
+How:
+
+```bash
+# 1. Allow the new port in UFW first. If SSH is public, allow it at the edge firewall too.
 sudo ufw allow <SSH-PORT>/tcp
 
-# 2. Add the new port ALONGSIDE 22 (keep both during the transition; drop 22 later)
-printf 'Port 22\nPort <SSH-PORT>\n' | sudo tee /etc/ssh/sshd_config.d/49-ssh-port.conf
+# 2. Listen on BOTH ports for now. If you write only the new port, port 22 closes at once.
+printf 'Port 22\nPort <SSH-PORT>\n' | sudo tee /etc/ssh/sshd_config.d/01-port.conf
 
-# 3. Validate + restart (keep at least TWO sessions open — see §1)
-sudo sshd -t && sudo systemctl restart ssh
+# 3. Check the config, then apply it with the command from the table above.
+sudo sshd -t
+sudo systemctl daemon-reload && sudo systemctl restart ssh.socket    # Ubuntu 24.04 and later
+# sudo systemctl restart ssh                                         # Debian, Raspberry Pi OS
 
-# 4. From a THIRD terminal, confirm the new port works — keep the old sessions open
-ssh -p <SSH-PORT> user@vps
+# 4. Check that both ports listen.
+sudo ss -tlnp | grep -E ':22 |:<SSH-PORT> '
 
-# 5. Only after that succeeds: set the drop-in to just `Port <SSH-PORT>`, reload, drop the 22 rule
-sudo ufw delete allow 22/tcp
-```
-> Adding *only* `Port <SSH-PORT>` when 22 was merely the default (no explicit `Port` line anywhere) **drops 22** — list both during the transition so you never cut your only way in.
+# 5. From a NEW terminal, log in on the new port. Keep the old sessions open.
+ssh -p <SSH-PORT> <YOUR-USERNAME>@<SERVER>
 
-**Socket-activated sshd (Ubuntu 24.04+):** the listening port lives in `ssh.socket`. Two traps here, both real lockouts:
-> **Trap 1 — wrong file:** *once the manual drop-in below exists*, editing `Port` in `sshd_config` has no effect — `/etc/systemd/system/ssh.socket.d/` outranks the generator. On a stock box with no manual drop-in, `sshd_config` still drives the socket (see the sub-case table in §5.3). Check `DropInPaths` to know which applies.
-> **Trap 2 — IPv6-only:** the base `ssh.socket` sets `BindIPv6Only=ipv6-only`, so a bare `ListenStream=<SSH-PORT>` binds **IPv6 only** and silently drops IPv4. You *must* list both address families.
-```bash
-# 1. Allow the new port at UFW (and at your cloud firewall)
-sudo ufw allow <SSH-PORT>/tcp
-
-# 2. Add <SSH-PORT> ALONGSIDE 22 via a socket drop-in — BOTH v4 and v6 (ListenStream is additive)
-sudo install -d /etc/systemd/system/ssh.socket.d
-printf '[Socket]\nListenStream=0.0.0.0:<SSH-PORT>\nListenStream=[::]:<SSH-PORT>\n' \
-  | sudo tee /etc/systemd/system/ssh.socket.d/10-add-port.conf
-sudo systemctl daemon-reload && sudo systemctl restart ssh.socket   # does NOT drop live sessions
-
-# 3. Confirm it listens on BOTH families and 22 is still up
-sudo ss -tlnp | grep -E ':22 |:<SSH-PORT> '   # expect four lines (22 + <SSH-PORT>, each on 0.0.0.0 and [::])
-
-# 4. From a NEW terminal, prove the new port before removing anything
-ssh -p <SSH-PORT> user@vps
-
-# 5. Only then drop 22: reset the list (empty ListenStream=) and re-add ONLY <SSH-PORT>
-printf '[Socket]\nListenStream=\nListenStream=0.0.0.0:<SSH-PORT>\nListenStream=[::]:<SSH-PORT>\n' \
-  | sudo tee /etc/systemd/system/ssh.socket.d/10-add-port.conf
-sudo systemctl daemon-reload && sudo systemctl restart ssh.socket
+# 6. Only after that works: keep just the new port, apply again, and close 22.
+echo 'Port <SSH-PORT>' | sudo tee /etc/ssh/sshd_config.d/01-port.conf
+sudo sshd -t
+sudo systemctl daemon-reload && sudo systemctl restart ssh.socket    # or: sudo systemctl restart ssh
 sudo ufw delete allow 22/tcp
 ```
 
-(Pick something in 1024–65535. Avoid common service ports: 8080, 3306, 5432, etc.)
+Restarting the socket does not drop sessions that are already open.
 
-**Verify:**
+Verify:
+
 ```bash
-sudo ss -tlnp | grep <SSH-PORT>     # listening on the new port (both v4 + v6)
-sudo ufw status verbose             # 22 gone, <SSH-PORT> present
+sudo ss -tlnp | grep -E ':22 |:<SSH-PORT> '     # only the new port, on IPv4 and IPv6
+systemctl show ssh.socket -p Listen            # on Ubuntu: the same answer from systemd
+sudo ufw status verbose                        # 22 is gone, the new port is there
 ```
 
-> **Note — when `sshd -T` can be trusted under socket activation.** It reports what
-> `sshd_config` says, which is only the truth if `sshd_config` is what feeds the socket:
->
-> - **Generator-driven box** (`DropInPaths` shows only `/run/systemd/generator/…`) — `sshd -T`
->   is accurate, because the generator derived the socket addresses from that same config.
-> - **Manual drop-in present** (`/etc/systemd/system/ssh.socket.d/…`) — `sshd -T` reports the
->   `sshd_config` values while the socket listens on the drop-in's. It will happily print
->   `port 22` while the box actually listens elsewhere.
->
-> `ss -tlnp` and `systemctl show ssh.socket -p Listen` are authoritative in **both** cases —
-> prefer them when the two disagree.
+If a file exists under `/etc/systemd/system/ssh.socket.d/`, `sshd -T` can show a port that is not the real one, because it reads the SSH config and the socket reads the other file. Trust `ss -tlnp`.
 
-**Caveat — RHEL/Fedora:** SELinux needs `semanage port -a -t ssh_port_t -p tcp <SSH-PORT>`. Ubuntu/Debian (no SELinux by default) doesn't.
+If fail2ban is installed, tell it about the new port (section 9.1).
 
-**Caveat — fail2ban:** if fail2ban is already installed, its `[sshd]` jail defaults to port `ssh` (22). After moving the port, set `port = <SSH-PORT>` in the jail so bans apply to the new port (see §9.1).
+### 5.4 No root login over SSH
 
-### 5.4 Disable root SSH login
+What: Nobody can log in as root over SSH.
 
-**What:** Prevent anyone from logging in as root over SSH.
+Why: Attackers always try root, because it always exists.
 
-**Why it protects:** Attackers always try root — it's guaranteed to exist. A named non-root user + sudo is one more unknown to defeat.
+How: Add to `/etc/ssh/sshd_config.d/00-hardening.conf`:
 
-**How:** Add to `/etc/ssh/sshd_config.d/99-local.conf`:
 ```
 PermitRootLogin no
 ```
 
-Then validate and restart:
 ```bash
 sudo sshd -t && sudo systemctl restart ssh
 ```
 
-**Verify:**
+Verify:
+
 ```bash
-sudo sshd -T | grep permitroot    # permitrootlogin no
-ssh -p <SSH-PORT> root@vps             # should fail
+sudo sshd -T | grep -i permitrootlogin     # permitrootlogin no
+ssh -p <SSH-PORT> root@<SERVER>            # must fail
 ```
 
-> **Belt & suspenders:** stock `/etc/ssh/sshd_config` ships `PermitRootLogin yes` (often ~line 42). Your `99-local.conf` overrides it only by include-order/first-match — so if that drop-in were ever removed or renamed, root SSH would silently re-open. Set the base file too: `sudo sed -i 's/^PermitRootLogin yes/PermitRootLogin no/' /etc/ssh/sshd_config`.
+### 5.5 Allow only named users
 
-### 5.5 Restrict to specific users (AllowUsers)
+What: A list of the users who may log in over SSH.
 
-**What:** Whitelist which users can authenticate over SSH.
+Why: If a service account ever gets a login shell or a key by mistake, SSH still refuses it.
 
-**Why it protects:** Even if a system service account ever gets a login shell by accident, sshd will reject it outright.
+How: Add to `/etc/ssh/sshd_config.d/00-hardening.conf`:
 
-**How:** Add to `/etc/ssh/sshd_config.d/99-local.conf`:
 ```
 AllowUsers <YOUR-USERNAME>
-# AllowGroups ssh-users    # alternative for multi-admin setups
+# For several admins, use a group instead:
+# AllowGroups ssh-users
 ```
 
-Then validate and restart:
 ```bash
 sudo sshd -t && sudo systemctl restart ssh
 ```
 
-**Verify:**
+Verify:
+
 ```bash
-sudo sshd -T | grep -i allowusers    # allowusers <YOUR-USERNAME>
-ssh -p <SSH-PORT> nobody@vps              # should fail with "Permission denied"
+sudo sshd -T | grep -i allowusers
 ```
 
----
+Then open a new session as your user before you close the old one.
 
-## 6. Phase 4 — Two-factor authentication (TOTP)
+## 6. Phase 4: A second factor for SSH
 
-*Add a phone-based second factor. After this phase, login requires key + passphrase + TOTP code.*
+Recommended, and required if SSH can be reached from the public internet. After this phase a login needs your key and a six-digit code from your phone.
 
-**Keep at least two SSH sessions open during this phase** — sshd restarts are required and you need a safety net if the PAM config is wrong.
+If SSH is reachable only over a private network, you may decide that a key with a passphrase is enough. Make that a decision you write down, not an accident.
 
-### 6.1 TOTP via PAM (Google Authenticator / Aegis / 1Password)
+Keep two SSH sessions open during this phase. A mistake in the login config locks out every new session.
 
-**What:** A 6-digit rotating code as a mandatory second factor on top of key auth.
+### 6.1 One-time codes (TOTP)
 
-**Why it protects:** If your private key is stolen and the passphrase is bypassed (e.g. malware on your laptop), the attacker still can't get in without your phone.
+What: A six-digit code that changes every 30 seconds, from an app such as Aegis, 1Password, or Google Authenticator. SSH asks for it after it has accepted your key.
 
-**How:**
+Why: If your key is stolen, the thief still needs your phone.
+
+How:
+
 ```bash
-# 1. Install PAM module
+# 1. Install the module
 sudo apt install libpam-google-authenticator
 
-# 2. As the SSH user (not root), generate the secret
+# 2. As your own user (not root), create the secret
 google-authenticator
-# Answer:
-#   - time-based?      yes
-#   - update file?     yes
-#   - disallow reuse?  yes
-#   - rate limit?      yes
-#   - window?          yes
-# Scan the QR with your authenticator app. SAVE THE RECOVERY CODES in your password manager.
+```
 
-# 3. Enable TOTP in PAM — insert AFTER @include common-auth in /etc/pam.d/sshd
-#    The guard prevents double-insertion if you re-run this step.
-grep -q 'pam_google_authenticator' /etc/pam.d/sshd || \
-  sudo sed -i '/^@include common-auth/a auth required pam_google_authenticator.so' /etc/pam.d/sshd
+Answer the questions like this:
 
-# 4. Configure sshd to invoke PAM keyboard-interactive
-sudo tee -a /etc/ssh/sshd_config.d/99-local.conf <<'EOF'
-KbdInteractiveAuthentication yes
-UsePAM yes
-EOF
+| Question | Answer |
+|---|---|
+| Time-based tokens? | y |
+| (Scan the QR code with your app now. If it asks, type a code from the app to confirm. Save the emergency codes in your password manager.) | |
+| Update your `.google_authenticator` file? | y |
+| Disallow multiple uses of the same token? | y |
+| Increase the window from 3 codes to 17? | n. A wider window makes codes easier to guess. Say yes only if the server clock is unreliable. |
+| Enable rate limiting? | y |
 
-# 5. Validate + restart
+```bash
+# 3. Change the SSH login rules: ask for the code, and do not ask for the account password.
+#    The key is the first factor. The code is the second.
+sudo sed -i 's/^@include common-auth/#@include common-auth/' /etc/pam.d/sshd
+grep -q pam_google_authenticator /etc/pam.d/sshd || \
+  sudo sed -i '/^#@include common-auth/a auth required pam_google_authenticator.so' /etc/pam.d/sshd
+grep -nE 'common-auth|google_authenticator' /etc/pam.d/sshd
+# Expect two lines: the include with a # in front, and the new line right below it.
+
+# 4. Tell SSH to require the key AND the code. In 00-hardening.conf, change the
+#    KbdInteractiveAuthentication line from section 5.2 to yes, and add the other two lines:
+#
+#      KbdInteractiveAuthentication yes
+#      UsePAM yes
+#      AuthenticationMethods publickey,keyboard-interactive
+
+# 5. Check and apply
 sudo sshd -t && sudo systemctl restart ssh
 ```
 
-**Verify:** Open a new SSH session — you should be prompted for a verification code after key auth. Auth log should show:
-```
-sshd(pam_google_authenticator)[...]: Accepted google_authenticator for <user>
-sshd[...]: Accepted keyboard-interactive/pam for <user> ...
-```
-Check the log directly:
+Apply steps 3 and 4 together. With step 3 alone nothing changes. With step 4 alone, SSH asks for the account password as the second factor.
+
+Verify: Open a new session. SSH accepts your key and then asks for a verification code.
+
 ```bash
-sudo grep 'google_authenticator\|keyboard-interactive' /var/log/auth.log | tail -5
+sudo sshd -T | grep -iE 'authenticationmethods|kbdinteractive'
+# authenticationmethods publickey,keyboard-interactive
+# kbdinteractiveauthentication yes
 ```
 
-**Recovery codes:** When you ran `google-authenticator`, it gave 5 emergency scratch codes. Each is single-use. Losing your phone without them means losing SSH access — use the cloud console to disable TOTP (`mv ~/.google_authenticator ~/.google_authenticator.disabled`).
+Notes:
 
-### 6.2 AuthenticationMethods: require both key AND TOTP
+- Every user who logs in needs their own `google-authenticator` setup. A user without one cannot log in.
+- Codes depend on the clock. Check that time sync is on: `timedatectl | grep synchronized`.
+- Emergency codes: the setup printed five. Each works once. If you lose the phone and the codes, log in on the provider's console and run `mv ~/.google_authenticator ~/.google_authenticator.disabled`, then set it up again.
+- A hardware security key is a stronger choice. Create the key with `ssh-keygen -t ed25519-sk`. The touch on the hardware key is the second factor, and you can skip the code setup.
+- Scripts cannot type a code. If another machine must log in on its own, give it its own user and key with narrow rights, and exempt only that user. Do not remove the second factor for people. Put the exception in a file of its own, and add the user to `AllowUsers`:
+  ```
+  # /etc/ssh/sshd_config.d/90-match-deploy.conf
+  Match User deploy
+      AuthenticationMethods publickey
+  ```
+  Check it with `sudo sshd -T -C user=deploy,host=x,addr=127.0.0.1 | grep -i authenticationmethods`.
+- An open SSH master connection (`ControlMaster` with `ControlPersist` in the client config) lets new sessions skip the login, including the code, for as long as it stays open. Keep `ControlPersist` short on machines that other software can use.
 
-**What:** Tells sshd that a successful login requires *all* listed methods, not any one of them.
+### 6.2 Why AuthenticationMethods matters
 
-**Why it protects:** Without this directive, sshd may accept key *or* TOTP independently. You want key *and* TOTP.
+What: `AuthenticationMethods publickey,keyboard-interactive` tells SSH that a login needs every method in the list.
 
-**How:** Add to `/etc/ssh/sshd_config.d/99-local.conf`:
-```
-AuthenticationMethods publickey,keyboard-interactive
-```
+Why: Without this line, SSH accepts any one method that is turned on. A key alone would be enough, or the code prompt alone. With the line, a login needs the key and then the code.
 
-Then restart:
-```bash
-sudo sshd -t && sudo systemctl restart ssh
-```
+Verify:
 
-**Verify:**
 ```bash
 sudo sshd -T | grep -i authenticationmethods
-# authenticationmethods publickey,keyboard-interactive
 ```
 
----
+## 7. Phase 5: Lock down access
 
-## 7. Phase 5 — Lock down access
+Each step here reduces what an attacker can reach or do.
 
-*Narrow SSH's exposure surface. Each step reduces what an attacker can do or reach.*
+### 7.1 Allow SSH only from the private network
 
-### 7.1 Scope UFW SSH rule to Tailscale interface
+What: Replace the public SSH rule in UFW with one that only accepts SSH on the VPN interface.
 
-**What:** Replace the public SSH allow rule with an interface-scoped one on `tailscale0`.
+Why: Public traffic to the SSH port now hits the default deny. An attacker who knows the port still cannot reach it.
 
-**Why it protects:** Public traffic to the SSH port now hits UFW's default-deny before reaching sshd. Only traffic arriving via the Tailscale interface passes through. Even if an attacker knows your port number, they can't reach it.
+How:
 
-**How:**
 ```bash
-# Remove the public rule
-sudo ufw delete allow <SSH-PORT>/tcp
-
-# Add tailscale-scoped rule
 sudo ufw allow in on tailscale0 to any port <SSH-PORT> proto tcp
-
-sudo ufw reload
+# Log in over the private network in a new terminal to prove it works, THEN remove the public rule:
+sudo ufw delete allow <SSH-PORT>/tcp
 ```
 
-**Verify:**
+Verify:
+
 ```bash
 sudo ufw status verbose
-# <SSH-PORT> on tailscale0   ALLOW IN    Anywhere
+# <SSH-PORT>/tcp on tailscale0     ALLOW IN    Anywhere
 
-# From a non-tailnet network:
-nc -vz <public-ip> <SSH-PORT>    # should time out
-# From a tailnet peer:
-ssh -p <SSH-PORT> vps             # should connect
+# From a network outside your private network:
+nc -vz <PUBLIC-IP> <SSH-PORT>      # must time out
 ```
 
-**Alternative / complement — do it at the cloud firewall instead.** If your provider has a cloud firewall (§4.1.1), the cleanest way to make SSH tailnet-only is to simply **not allow the SSH port at the edge** (while allowing Tailscale's UDP 41641). SSH then arrives only through the tunnel, the public internet can't reach the port at all, and there's no `tailscale0`-scoped UFW rule to maintain. It also sidesteps §7.6's boot-order lockout risk. Doing it at the edge *and* in UFW is fine belt-and-braces.
+The simplest way is at the edge firewall: do not allow the SSH port there at all (section 4.1). Doing both is fine.
 
-### 7.2 MaxAuthTries
+### 7.2 Fewer login attempts per connection
 
-**What:** Limit authentication attempts per connection.
+What: `MaxAuthTries` limits how many times one connection may try to log in. `LoginGraceTime` limits how long it may take.
 
-**Why it protects:** Default is 6. Lowering to 3 reduces the window during bad-key or wrong-TOTP situations.
+Why: The defaults are 6 tries and 2 minutes. Lower values give an attacker less room, and free up stuck connections sooner.
 
-**How:** Add to `/etc/ssh/sshd_config.d/99-local.conf`:
+How: Add to `/etc/ssh/sshd_config.d/00-hardening.conf`:
+
 ```
 MaxAuthTries 3
+LoginGraceTime 30
 ```
 
-Then validate and restart:
 ```bash
 sudo sshd -t && sudo systemctl restart ssh
 ```
 
-**Verify:**
+Verify:
+
 ```bash
-sudo sshd -T | grep maxauthtries    # maxauthtries 3
+sudo sshd -T | grep -iE 'maxauthtries|logingracetime'
 ```
 
-### 7.3 ClientAliveInterval / ClientAliveCountMax
+### 7.3 Drop dead connections
 
-**What:** Server-side keepalive. Disconnects unresponsive sessions after a timeout.
+What: The server checks every few minutes that the client still answers, and closes the session if it does not.
 
-**Why it protects:** Stale sessions left open on a compromised laptop are a forever-open back door. A 10-minute unresponsive timeout cleans them up.
+Why: It cleans up sessions whose client has gone away, for example a laptop that lost its network. It does not close a session that is idle but still connected. An unlocked laptop with an open session stays logged in. Lock your screen. If you want idle sessions closed as well, OpenSSH 9.2 and later has `ChannelTimeout`, for example `ChannelTimeout session=30m`.
 
-**How:** Add to `/etc/ssh/sshd_config.d/99-local.conf`:
+How: Add to `/etc/ssh/sshd_config.d/00-hardening.conf`:
+
 ```
 ClientAliveInterval 300
 ClientAliveCountMax 2
-# → disconnects after ~10 min of an unresponsive client
+# Closes the session after about 10 minutes without an answer from the client.
 ```
 
-Then validate and restart:
 ```bash
 sudo sshd -t && sudo systemctl restart ssh
 ```
 
-**Verify:**
+Verify:
+
 ```bash
 sudo sshd -T | grep -i clientalive
-# clientaliveinterval 300
-# clientalivecountmax 2
 ```
 
-### 7.4 Disable X11 forwarding
+### 7.4 Turn off forwarding you do not use
 
-**What:** Turn off X11 and optionally TCP port forwarding.
+What: SSH can forward graphical programs (X11), network ports, and your key agent. Turn off the ones you do not use.
 
-**Why it protects:** Reduces what a compromised SSH session can do — e.g. tunnelling traffic from the server to arbitrary internal hosts.
+Why: Forwarding lets a session reach further than the server itself. Each kind you leave on is something a hijacked session can use.
 
-**How:** Add to `/etc/ssh/sshd_config.d/99-local.conf`:
+How: Add to `/etc/ssh/sshd_config.d/00-hardening.conf`:
+
 ```
 X11Forwarding no
-# Only set these to 'no' if you DON'T use SSH tunnelling:
+AllowAgentForwarding no
+# Set this to no only if you never use SSH tunnels (ssh -L):
 # AllowTcpForwarding no
-# AllowAgentForwarding no
 ```
 
-Then validate and restart:
 ```bash
 sudo sshd -t && sudo systemctl restart ssh
 ```
 
-**Verify:**
+Verify:
+
 ```bash
-sudo sshd -T | grep x11forwarding    # x11forwarding no
+sudo sshd -T | grep -iE 'x11forwarding|allowagentforwarding|allowtcpforwarding'
 ```
 
-**Note:** If you tunnel internal services (e.g. `ssh -L 5432:127.0.0.1:5432 vps` to access a containerised Postgres), keep `AllowTcpForwarding yes`.
+If you reach internal services through a tunnel, for example `ssh -L 5432:127.0.0.1:5432 <SERVER>` for a database, keep `AllowTcpForwarding yes`.
 
-### 7.5 SSH cryptographic algorithm tightening
+### 7.5 Modern encryption only
 
-**What:** Restrict which Ciphers / MACs / KexAlgorithms / HostKeyAlgorithms sshd advertises. Drop weak/legacy ones.
+What: Limit the encryption algorithms SSH offers to modern ones.
 
-**Why it protects:** Ubuntu's default sshd advertises known-weak algorithms (`hmac-sha1`, `umac-64`, NIST-curve ECDSA). They widen the attack surface and fail compliance scans.
+Why: The default list still includes old algorithms, kept for old clients. Security scanners flag them, and you do not need them.
 
-**Reference:** Mozilla SSH Guidelines + ssh-audit recommendations.
+How: Add to `/etc/ssh/sshd_config.d/00-hardening.conf`:
 
-**How:** Add to `/etc/ssh/sshd_config.d/99-local.conf`:
 ```
 HostKeyAlgorithms ssh-ed25519,ssh-ed25519-cert-v01@openssh.com,sk-ssh-ed25519@openssh.com,sk-ssh-ed25519-cert-v01@openssh.com,rsa-sha2-512,rsa-sha2-256
 KexAlgorithms sntrup761x25519-sha512@openssh.com,curve25519-sha256,curve25519-sha256@libssh.org,diffie-hellman-group16-sha512,diffie-hellman-group18-sha512
@@ -793,251 +746,202 @@ MACs hmac-sha2-512-etm@openssh.com,hmac-sha2-256-etm@openssh.com,umac-128-etm@op
 PubkeyAcceptedAlgorithms ssh-ed25519,ssh-ed25519-cert-v01@openssh.com,sk-ssh-ed25519@openssh.com,sk-ssh-ed25519-cert-v01@openssh.com,rsa-sha2-512,rsa-sha2-256
 ```
 
-Then validate and restart:
 ```bash
 sudo sshd -t && sudo systemctl restart ssh
 ```
 
-**Verify (from a tailnet peer or your laptop):**
+These lists were tested on OpenSSH 9.6 (Ubuntu 24.04). Two things to know:
+
+- SSH rejects the whole config if a list names an algorithm it does not know. `sshd -t` catches this. Do not copy lists from a guide written for a newer version.
+- On OpenSSH 9.9 or later, put `mlkem768x25519-sha256` first in `KexAlgorithms`. It is the newer key exchange that resists future quantum computers. Check what your version supports with `ssh -Q kex`.
+
+Verify (from another machine):
+
 ```bash
 pipx install ssh-audit
-ssh-audit -p <SSH-PORT> <vps-ip>
-# Want all-green or near-green.
+ssh-audit -p <SSH-PORT> <SERVER>
+# Mostly green. Read the advice for anything red.
 ```
 
-**Caveats:**
-- Removing `ssh-rsa` breaks clients older than OpenSSH 8.0 (2019). Modern clients are fine.
-- Removing `diffie-hellman-group14-sha256` may break WinSCP < 5.20 and similar legacy clients.
+Very old SSH clients may fail to connect after this. Update the client.
 
-### 7.6 Bind sshd to Tailscale interface only (defence in depth)
+### 7.6 Make SSH listen only on the private network address
 
-**What:** Tell sshd to listen only on the Tailscale IP, not all interfaces.
+What: SSH listens on the VPN address only, not on every address.
 
-**Why it protects:** Belt + braces. Even if UFW is accidentally disabled, sshd is invisible to anything not on the tailnet.
+Why: A second lock. If the firewall is ever turned off by mistake, SSH still does not exist on the public address.
 
-**Critical caveat — highest lockout risk in this guide:** If Tailscale fails to start after a reboot and sshd is bound to its IP, SSH is completely unavailable. The cloud console is your **only** recovery path. Before proceeding:
+This step has the highest lockout risk in the playbook. If the VPN does not come up, SSH is gone and the provider's console is the only way in. It is optional if section 4.1 or section 7.1 already keeps SSH private. Before you do it:
 
-1. **Disable node-key expiry for this host (§4.2).** A lapsed key drops the box off the tailnet
-   months later and locks you out exactly as hard as tailscaled failing. Do this first:
+1. Turn off key expiry for this server (section 4.2).
+2. Check that the VPN starts at boot and has survived at least one reboot:
    ```bash
-   tailscale status --json | grep -i keyexpiry    # want null / "None"
+   systemctl is-enabled tailscaled    # enabled
+   tailscale status
    ```
-2. Confirm `tailscaled` is enabled at boot and has survived at least one reboot:
-   ```bash
-   systemctl is-enabled tailscaled    # must be "enabled"
-   tailscale status                   # must be "Running"
-   ```
-3. If you haven't rebooted since installing Tailscale, do so now and confirm it comes back before continuing.
-4. Have your cloud-provider console open and ready — and if you keep it disabled by default,
-   confirm you can re-enable it (§4.2).
-5. Keep at least two SSH sessions open while applying this step.
+3. Have the provider's console open.
+4. Keep two SSH sessions open.
 
-**How:**
+How:
+
 ```bash
 TS4=$(tailscale ip -4)
 TS6=$(tailscale ip -6)
-sudo cp /etc/ssh/sshd_config /etc/ssh/sshd_config.bak-$(date +%Y%m%d-%H%M%S)
-sudo tee -a /etc/ssh/sshd_config.d/99-local.conf <<EOF
-
-ListenAddress $TS4
-ListenAddress $TS6
-EOF
-sudo sshd -t || echo "INVALID — restore the backup, do not proceed"
+printf 'ListenAddress %s\nListenAddress %s\n' "$TS4" "$TS6" | sudo tee /etc/ssh/sshd_config.d/02-listen.conf
+sudo sshd -t
 ```
 
-Then apply it **the way that matches how sshd is started** (§5.3) — this is where people get a
-false sense of security:
+Apply it the way your system needs (section 5.3):
 
 ```bash
-# Socket-activated (Ubuntu 24.04+, generator-driven): reloading sshd does NOTHING here.
+# Ubuntu 24.04 (ssh.socket active):
 sudo systemctl daemon-reload && sudo systemctl restart ssh.socket
 
-# Classic (non-socket) sshd:
+# Debian, Raspberry Pi OS (ssh.socket inactive):
 sudo systemctl restart ssh
 ```
 
-Existing sessions survive both — socket-activated connections are separate processes, so
-restarting the socket only changes what is accepted *next*.
+On Ubuntu 24.04 the socket can bind an address that does not exist yet (`systemctl show ssh.socket -p FreeBind` says yes), so SSH still starts when the VPN comes up late. On systems where SSH opens its own port, SSH fails to start if the VPN address is missing at that moment. On those systems prefer section 7.1.
 
-**Verify — prove the listener, don't read the config:**
+Verify:
+
 ```bash
-ss -tlnp | grep -E ':<SSH-PORT>'
-# Expect ONLY the overlay addresses. No 0.0.0.0, no [::].
-
-# Empirical check from the box itself — bash's /dev/tcp needs no extra packages:
-timeout 5 bash -c 'exec 3<>/dev/tcp/<OVERLAY-IP>/<SSH-PORT>' && echo "overlay: OPEN" || echo "overlay: closed"
-timeout 5 bash -c 'exec 3<>/dev/tcp/<PUBLIC-IP>/<SSH-PORT>'  && echo "public v4: OPEN (unexpected)" || echo "public v4: closed"
-timeout 5 bash -c 'exec 3<>/dev/tcp/<PUBLIC-IPV6>/<SSH-PORT>' && echo "public v6: OPEN (unexpected)" || echo "public v6: closed"
+sudo ss -tlnp | grep ':<SSH-PORT> '
+# Only the VPN addresses. No 0.0.0.0 and no [::].
 ```
 
-> **What that actually proves.** Run from the box, these test whether a *socket is bound* to each
-> address — they do **not** test firewall reachability, because traffic to your own address never
-> leaves the host. That is exactly what you want here: binding is the property under test, and a
-> "closed" result means no listener exists on the public IP at all, independent of any firewall.
-> To test the firewall too, connect from an external host.
+Then open a new session over the private network and complete a full login before you close the old one.
 
-**Finally, open a NEW session over the overlay and complete a full login before closing the old
-one.** A successful TCP handshake only proves the socket answers; it does not exercise the key +
-TOTP path.
+### 7.7 Remove services you forgot or do not need
 
-### 7.7 Remove forgotten / unnecessary services (headless-server blind spots)
+What: Find and remove services that have no reason to run on a server but listen anyway.
 
-**What:** Hunt down and remove daemons that have no business running on a
-headless, single-purpose VPS but quietly listen anyway. Three categories account
-for most surprises:
+Why: Every running service is something to attack. The dangerous ones are those you did not install on purpose or have forgotten. Section 4.4 finds them. This section removes them.
 
-**Why it protects:** Every running daemon is attack surface. The dangerous ones
-are those you didn't install deliberately or have forgotten — they don't show up
-when you reason about "my stack," only when you enumerate what's actually
-running. These are exactly the things §4.4's port audit surfaces; this section is
-how you clean them up.
+User services that keep running. A service started with `systemctl --user` keeps running after logout if "lingering" is on for that user. It does not show in the normal service list.
 
-**A. `systemd --user` services (incl. lingering).** User-level services keep
-running after you log out if *lingering* is enabled — a persistence vector that
-hides from `systemctl list-units` (the system manager) entirely.
 ```bash
-# Enumerate per-user services and who has lingering enabled
-systemctl --user list-units --type=service        # run as the user
-loginctl list-users
-loginctl user-status <user> | grep -i linger
+systemctl --user list-units --type=service     # run as that user
+ls /var/lib/systemd/linger/                    # users with lingering on
 
-# Remove one you don't want:
-systemctl --user disable --now <name>.service
-loginctl disable-linger <user>                     # if nothing else needs it
+systemctl --user disable --now <NAME>.service
+sudo loginctl disable-linger <USER>            # if nothing else needs it
 ```
 
-**B. Remote-desktop daemons.** NoMachine (`nxd`), xrdp, x11vnc/tigervnc,
-AnyDesk, TeamViewer — full GUI login surfaces, usually password-auth, often
-internet-facing on install. On a headless box managed over SSH they're pure
-liability.
-```bash
-# Detect
-dpkg -l | grep -Ei 'nomachine|xrdp|x11vnc|tigervnc|vino|anydesk|teamviewer'
-sudo ss -tulnp | grep -E ':4000|:3389|:590[0-9]'   # NX / RDP / VNC ports
+Remote-desktop services. NoMachine, xrdp, VNC, AnyDesk, TeamViewer, and RustDesk give a full graphical login, often with a password, often open to the internet from the moment they are installed. A server managed over SSH does not need them.
 
-# Remove (NoMachine example — purge the package, drop its firewall rules)
-sudo /usr/NX/bin/nxserver --stop 2>/dev/null
-sudo apt-get purge -y nomachine
-sudo rm -rf /usr/NX
-sudo ufw delete allow 4000/tcp; sudo ufw delete allow 4000/udp
+```bash
+dpkg -l | grep -Ei 'nomachine|xrdp|x11vnc|tigervnc|vino|anydesk|teamviewer|rustdesk'
+sudo ss -tulnp | grep -E ':4000|:3389|:590[0-9]'
+
+sudo apt-get purge -y <PACKAGE>
+sudo ufw status numbered                       # delete the rules that went with it
 ```
 
-**C. avahi / mDNS (5353).** Service discovery for LANs. On a public VPS it
-serves no purpose and broadcasts info; it also listens on UDP 5353 (which a
-TCP-only port scan misses — see §4.4).
+Network discovery (avahi, mDNS, UDP port 5353). It announces the server on the local network. A VPS does not need it. Note that a scan of TCP ports alone will not see it.
+
 ```bash
 sudo systemctl disable --now avahi-daemon.service avahi-daemon.socket
-# or remove outright: sudo apt-get purge -y avahi-daemon
-sudo ufw delete allow 5353/udp 2>/dev/null
 ```
 
-**Verify:**
+Verify:
+
 ```bash
-sudo ss -tulnp | grep -E '0\.0\.0\.0:|\[::\]:'    # the daemon's ports are gone
-systemctl --user list-units --type=service         # no unexpected user services
-dpkg -l | grep -Ei 'nomachine|xrdp|vnc|anydesk|teamviewer'   # empty
+sudo ss -tulnp | grep -E '0\.0\.0\.0:|\[::\]:'    # the ports are gone
+dpkg -l | grep -Ei 'nomachine|xrdp|vnc|anydesk|teamviewer|rustdesk'   # empty
 ```
 
----
+## 8. Phase 6: OS and kernel hardening
 
-## 8. Phase 6 — OS / kernel hardening
+System-wide controls that limit the damage when one process is taken over.
 
-*System-wide controls that limit damage from any compromised process.*
+### 8.1 Automatic security updates
 
-### 8.1 Automatic security updates (unattended-upgrades)
+What: The system installs security updates by itself, and reboots when an update needs it.
 
-**What:** Automatically install security patches without manual intervention.
+Why: Most servers that get broken into were running software with a known, already fixed bug. Automatic updates close the gap between the fix and your server.
 
-**Why it protects:** Closes the window between CVE disclosure and patch installation. Most compromised servers run known-vulnerable software.
+How:
 
-**How:**
 ```bash
 sudo apt install unattended-upgrades
 sudo dpkg-reconfigure -plow unattended-upgrades   # answer Yes
+```
 
-# Enable auto-reboot so kernel updates actually apply:
-sudo tee -a /etc/apt/apt.conf.d/50unattended-upgrades <<'EOF'
+Put your own settings in a separate file. Do not edit `50unattended-upgrades`, because a package update can replace it.
 
+```bash
+sudo tee /etc/apt/apt.conf.d/52unattended-upgrades-local <<'EOF'
+// Reboot when an update needs it (for example a new kernel).
 Unattended-Upgrade::Automatic-Reboot "true";
-Unattended-Upgrade::Automatic-Reboot-WithUsers "true";
 Unattended-Upgrade::Automatic-Reboot-Time "04:00";
+// true: reboot even if someone is logged in. false: wait until nobody is.
+Unattended-Upgrade::Automatic-Reboot-WithUsers "true";
+
+// Software from other sources is NOT updated unless you list it here.
+// Add one line for each extra source you use. These two are common:
+Unattended-Upgrade::Origins-Pattern {
+        "origin=Docker,label=Docker CE";
+        "origin=Tailscale,label=Tailscale";
+};
+
+// Remove old kernels and packages nothing needs any more.
+Unattended-Upgrade::Remove-Unused-Kernel-Packages "true";
+Unattended-Upgrade::Remove-Unused-Dependencies "true";
 EOF
 ```
 
-**Note:** `Automatic-Reboot-WithUsers "true"` means the VPS **will reboot at 04:00 even with active sessions**. Any open `tmux`/`screen` sessions or running scripts will be killed. If you need to prevent this during specific windows, temporarily set it to `"false"` and re-enable afterward.
+To find the right `origin` and `label` for a source, run `apt-cache policy` and read the `o=` and `l=` values in its line.
 
-> **`04:00` in whose timezone?** The **system's** — not yours. Providers commonly image VPSes in
-> their own datacentre region, so a box you administer from another country can sit hours away
-> from your local time. A "quiet 4 AM reboot" then lands in the middle of your working day.
-> ```bash
-> timedatectl                       # the system timezone every scheduled job resolves against
-> date; TZ=<YOUR-TZ> date           # compare system time to yours
-> ```
-> Either set the box to a timezone you reason in (`sudo timedatectl set-timezone <TZ>` — note this
-> shifts *all* log timestamps), or convert deliberately and write the offset in a comment next to
-> every scheduled entry.
->
-> **`CRON_TZ` will not save you on Debian/Ubuntu.** It is a *cronie* (RHEL-family) extension.
-> Debian/Ubuntu `cron` (3.0pl1) does not implement it, does not warn, and silently runs the job
-> at the system timezone instead — so a crontab that *looks* correctly localised runs hours off.
-> ```bash
-> man 5 crontab | grep -c CRON_TZ   # 0 on Debian/Ubuntu ⇒ unsupported, remove the line
-> ```
-> Verify with reality, not intent: have the job log `date` on each run and check that the recorded
-> times match what you expected. If you genuinely need a fixed wall-clock time in a specific zone
-> regardless of DST, use a systemd timer — `OnCalendar` accepts an explicit timezone
-> (`OnCalendar=*-*-* 03:00:00 <TZ>`, systemd 252+) — rather than cron.
+Things to decide:
 
-**Verify:**
+- The reboot. A new kernel does nothing until the server reboots. With `Automatic-Reboot-WithUsers "true"`, the server reboots at the set time even while you are logged in, and anything running in `tmux` or `screen` stops. With `"false"`, it waits until nobody is logged in. A `tmux` session that is left open counts as logged in, so on a server you work on every day the reboot may never happen. If you choose `"false"`, check `/var/run/reboot-required` every week and reboot by hand.
+- The time. `04:00` is in the server's own time zone, which is often not yours. Check with `timedatectl`.
+- What it does not cover. It updates packages from the system's own sources, plus the ones you listed. It does not move you to a new release of the operating system, and it does not update container images (section 10.5).
+- On Ubuntu, Ubuntu Pro adds kernel patches that apply without a reboot (Livepatch) and security updates for more packages. It is free for a small number of machines. Check with `pro status`.
+
+Verify:
+
 ```bash
-systemctl is-active unattended-upgrades        # active
-systemctl is-enabled unattended-upgrades       # enabled
-sudo unattended-upgrades --dry-run --debug | tail -20
-grep 'Automatic-Reboot' /etc/apt/apt.conf.d/50unattended-upgrades
-ls /var/run/reboot-required 2>&1               # should not exist after auto-reboot
+systemctl is-enabled unattended-upgrades                       # enabled
+apt-config dump | grep -E 'Unattended-Upgrade::(Automatic-Reboot|Origins-Pattern|Allowed-Origins)'
+sudo unattended-upgrade --dry-run --debug 2>&1 | tail -20
+ls /var/run/reboot-required 2>&1                               # "No such file" is the good result
+uname -r; ls /boot/vmlinuz-* | sort -V | tail -1               # running kernel, and newest installed kernel
 ```
 
-**Note:** Postgres major-version upgrades are NOT applied automatically — they stay in the security pocket. Major upgrades remain manual. That's intentional.
+### 8.2 AppArmor
 
-### 8.2 AppArmor (Mandatory Access Control)
+What: AppArmor gives each program a profile that says which files and network features it may use. The limits apply even when the program runs as root.
 
-**What:** Per-application security profiles that constrain what files/network/syscalls a process can use, even if running as root.
+Why: A service that is taken over stays inside its profile. Docker applies a default profile to every container.
 
-**Why it protects:** A compromised service (e.g. a CVE in nginx) is contained — the attacker can't escape the profile to read `/etc/shadow` or pivot to other services.
+How: AppArmor is on by default on Ubuntu and Debian. Check it:
 
-**How:** AppArmor is preinstalled and active on Ubuntu by default. Verify:
 ```bash
-sudo aa-status
-# Should show "apparmor module is loaded" + N profiles in enforce mode.
-sudo systemctl is-active apparmor    # active
+sudo aa-status | head -5                   # "apparmor module is loaded" and a count of profiles
+sudo systemctl is-active apparmor          # active
+sudo aa-status | grep docker-default       # present when Docker is running containers
 ```
 
-For Docker, the `docker-default` AppArmor profile is automatically applied to containers.
+Verify: the commands above. If AppArmor is off, see section 13 for your system.
 
-**Verify Docker confinement:**
-```bash
-sudo aa-status | grep docker-default    # in enforce mode
-```
+### 8.3 Kernel settings: network
 
-**Caveat — RHEL/Fedora/CentOS:** SELinux instead of AppArmor. Don't disable it — same defence-in-depth purpose.
+What: Kernel settings that refuse odd or forged network packets.
 
-### 8.3 Sysctl: network hardening
-
-**What:** Kernel networking knobs that reject malformed or suspicious packets.
-
-**Why each protects:**
-
-| Setting | What | Why |
+| Setting | What it does | Why |
 |---|---|---|
-| `net.ipv4.tcp_syncookies = 1` | SYN cookies | Mitigates SYN-flood DoS |
-| `net.ipv4.conf.all.rp_filter = 1` | Reverse-path filter | Drops packets with spoofed source IPs |
-| `net.ipv4.conf.all.accept_source_route = 0` | Refuse source-routed packets | Old IP feature, used for bypassing routing rules |
-| `net.ipv4.conf.all.accept_redirects = 0` | Refuse ICMP redirects | Defends against MITM re-routing attempts |
-| `net.ipv4.conf.all.send_redirects = 0` | Don't send ICMP redirects | Hosts shouldn't act like routers |
-| `net.ipv4.conf.all.log_martians = 1` | Log spoofed packets | Visibility into spoofing attempts |
-| `net.ipv4.icmp_echo_ignore_broadcasts = 1` | Ignore ICMP-broadcast pings | Prevents Smurf-attack amplification |
+| `net.ipv4.tcp_syncookies = 1` | Keeps accepting connections during a flood of fake connection requests | Protects against a common denial-of-service attack |
+| `net.ipv4.conf.all.rp_filter = 1` | Drops packets that claim a source address they could not have come from | Blocks forged addresses |
+| `accept_source_route = 0` | Refuses packets that carry their own route | An old feature, used to get around routing rules |
+| `accept_redirects = 0` | Ignores messages that tell the server to use a different route | Blocks traffic hijacking |
+| `send_redirects = 0` | Does not send such messages | A server is not a router |
+| `log_martians = 1` | Logs packets with impossible addresses | Lets you see forgery attempts |
+| `icmp_echo_ignore_broadcasts = 1` | Ignores pings sent to a whole network | Stops the server being used to flood others |
 
-**How:**
+How:
+
 ```bash
 sudo tee /etc/sysctl.d/99-network-hardening.conf <<'EOF'
 net.ipv4.tcp_syncookies = 1
@@ -1045,6 +949,8 @@ net.ipv4.conf.all.rp_filter = 1
 net.ipv4.conf.default.rp_filter = 1
 net.ipv4.conf.all.accept_source_route = 0
 net.ipv4.conf.default.accept_source_route = 0
+net.ipv6.conf.all.accept_source_route = 0
+net.ipv6.conf.default.accept_source_route = 0
 net.ipv4.conf.all.accept_redirects = 0
 net.ipv4.conf.default.accept_redirects = 0
 net.ipv6.conf.all.accept_redirects = 0
@@ -1058,34 +964,35 @@ EOF
 sudo sysctl --system
 ```
 
-**Verify:**
+UFW undoes one of these. UFW applies its own settings file when it starts, after the system has applied yours, and that file sets `log_martians` to 0. Fix it in UFW's file:
+
 ```bash
-sysctl net.ipv4.tcp_syncookies net.ipv4.conf.all.rp_filter \
-  net.ipv4.conf.all.send_redirects net.ipv4.conf.all.log_martians \
-  net.ipv4.conf.all.accept_redirects net.ipv4.conf.all.accept_source_route
-# All should show the hardened values set above.
+sudo sed -i 's#^net/ipv4/conf/all/log_martians=0#net/ipv4/conf/all/log_martians=1#' /etc/ufw/sysctl.conf
+sudo sed -i 's#^net/ipv4/conf/default/log_martians=0#net/ipv4/conf/default/log_martians=1#' /etc/ufw/sysctl.conf
+sudo ufw reload
 ```
 
-> **Gotcha — UFW re-applies its own sysctl and overrides `log_martians`.** `/etc/default/ufw` sets `IPT_SYSCTL=/etc/ufw/sysctl.conf`, and that file ships `net/ipv4/conf/all/log_martians=0`. Because `ufw` starts *after* `systemd-sysctl`, it **resets `log_martians` back to 0** on every boot — your value is silently lost (keys UFW doesn't touch, like `rp_filter`, survive, which is what makes this easy to miss). Fix it at UFW's source:
-> ```bash
-> sudo sed -i 's#^net/ipv4/conf/all/log_martians=0#net/ipv4/conf/all/log_martians=1#' /etc/ufw/sysctl.conf
-> sudo sed -i 's#^net/ipv4/conf/default/log_martians=0#net/ipv4/conf/default/log_martians=1#' /etc/ufw/sysctl.conf
-> sudo systemctl reload ufw
-> ```
+Verify:
 
-### 8.4 Sysctl: filesystem hardening
+```bash
+sysctl net.ipv4.tcp_syncookies net.ipv4.conf.all.rp_filter net.ipv4.conf.all.send_redirects \
+  net.ipv4.conf.all.log_martians net.ipv4.conf.all.accept_redirects net.ipv4.conf.all.accept_source_route
+```
 
-**What:** Kernel knobs that prevent file-system race-condition exploits.
+Check again after the next reboot. Settings that another tool resets are easy to miss.
 
-**Why each protects:**
+### 8.4 Kernel settings: files
 
-| Setting | What | Why |
-|---|---|---|
-| `fs.protected_hardlinks = 1` | Restrict hardlink creation | Prevents `/tmp` race-condition file overwrites |
-| `fs.protected_symlinks = 1` | Restrict symlink follow in `/tmp` | Same class of attacks |
-| `fs.suid_dumpable = 0` | Disable core dumps from SUID binaries | Prevents leaking memory contents of privileged programs |
+What: Kernel settings that block a family of tricks with links and shared folders such as `/tmp`.
 
-**How:**
+| Setting | What it does |
+|---|---|
+| `fs.protected_hardlinks = 1`, `fs.protected_symlinks = 1` | A user cannot use links in shared folders to make a privileged program write the wrong file |
+| `fs.protected_fifos = 1`, `fs.protected_regular = 1` | The same idea for pipes and plain files in shared folders |
+| `fs.suid_dumpable = 0` | Privileged programs do not write their memory to disk when they crash |
+
+How:
+
 ```bash
 sudo tee /etc/sysctl.d/99-fs-hardening.conf <<'EOF'
 fs.protected_hardlinks = 1
@@ -1097,333 +1004,286 @@ EOF
 sudo sysctl --system
 ```
 
-**Verify:**
+On Ubuntu, the crash reporter (apport) sets `fs.suid_dumpable` back to 2 at boot. A server does not need it:
+
 ```bash
-sysctl fs.protected_hardlinks fs.protected_symlinks \
-  fs.protected_fifos fs.protected_regular fs.suid_dumpable
-# fs.protected_hardlinks = 1
-# fs.protected_symlinks = 1
-# fs.protected_fifos = 1
-# fs.protected_regular = 1
-# fs.suid_dumpable = 0
+sudo systemctl disable --now apport
+sudo sed -i 's/^enabled=1/enabled=0/' /etc/default/apport
 ```
 
-> **Gotcha — `apport` resets `suid_dumpable` to 2 at boot.** Ubuntu's crash reporter re-enables SUID core dumps *after* `systemd-sysctl` runs, so `fs.suid_dumpable = 0` won't stick while apport is active. Servers don't need apport — disabling it also removes a crash-handling attack surface:
-> ```bash
-> sudo systemctl disable --now apport
-> sudo sed -i 's/^enabled=1/enabled=0/' /etc/default/apport
-> ```
+Verify:
 
-### 8.5 Sysctl: kernel info-leak hardening
+```bash
+sysctl fs.protected_hardlinks fs.protected_symlinks fs.protected_fifos fs.protected_regular fs.suid_dumpable
+```
 
-**What:** Hide kernel addresses and diagnostics from unprivileged users.
+A value of 2 for `fs.protected_regular` or `fs.protected_fifos` is stricter than 1 and is fine.
 
-**Why each protects:**
+### 8.5 Kernel settings: hide kernel details
 
-| Setting | What | Why |
+What: Hide kernel memory addresses and logs from normal users, and turn off a kernel feature that normal users do not need.
+
+| Setting | What it does | Why |
 |---|---|---|
-| `kernel.kptr_restrict = 2` | Hide kernel pointers everywhere | Prevents address leaks for KASLR bypass |
-| `kernel.dmesg_restrict = 1` | dmesg requires root | dmesg can leak addresses and hardware info |
-| `kernel.unprivileged_bpf_disabled = 2` | Disable unprivileged BPF (locked) | Removes a major kernel-attack surface; value 2 = cannot be changed even by root at runtime |
-| `net.core.bpf_jit_harden = 2` | Harden BPF JIT | Defence against JIT-spray attacks |
-| `kernel.randomize_va_space = 2` | Full ASLR | Already default on Ubuntu; confirm it's set |
+| `kernel.kptr_restrict = 2` | Hides kernel memory addresses from everyone | Many kernel attacks need those addresses |
+| `kernel.dmesg_restrict = 1` | Only root can read the kernel log | The log can leak addresses and hardware details |
+| `kernel.unprivileged_bpf_disabled = 1` | Normal users cannot load BPF programs | BPF has been a frequent source of kernel bugs |
+| `net.core.bpf_jit_harden = 2` | Hardens the BPF compiler | Makes a known attack technique harder |
+| `kernel.randomize_va_space = 2` | Randomizes where programs sit in memory | The default. This line makes sure it stays on. |
 
-**How:**
+About `kernel.unprivileged_bpf_disabled`: 1 turns the feature off and locks the setting until the next reboot. 2 also turns it off, but root can turn it on again. Both protect you. Ubuntu ships with 2.
+
+How:
+
 ```bash
 sudo tee /etc/sysctl.d/99-kernel-hardening.conf <<'EOF'
 kernel.kptr_restrict = 2
 kernel.dmesg_restrict = 1
-kernel.unprivileged_bpf_disabled = 2
+kernel.unprivileged_bpf_disabled = 1
 net.core.bpf_jit_harden = 2
 kernel.randomize_va_space = 2
 EOF
 sudo sysctl --system
 ```
 
-**Verify:**
+Verify:
+
 ```bash
-sysctl kernel.kptr_restrict kernel.dmesg_restrict \
-  kernel.unprivileged_bpf_disabled net.core.bpf_jit_harden \
-  kernel.randomize_va_space
-# kernel.kptr_restrict = 2
-# kernel.dmesg_restrict = 1
-# kernel.unprivileged_bpf_disabled = 2
-# net.core.bpf_jit_harden = 2
-# kernel.randomize_va_space = 2
+sudo sysctl kernel.kptr_restrict kernel.dmesg_restrict kernel.unprivileged_bpf_disabled \
+  net.core.bpf_jit_harden kernel.randomize_va_space
 ```
 
 ### 8.6 Lock the root password
 
-**What:** Mark the root account as having no usable password.
+What: The root account has no usable password.
 
-**Why it protects:** Eliminates root password auth via Linux console, recovery mode, or any path that asks for a password. You still reach root via your unprivileged user + sudo.
+Why: Nobody can log in as root with a password, on the console or anywhere else. You still become root through sudo.
 
-**How:**
+How:
+
 ```bash
-# Confirm sudo works first:
+# 1. Your own user must be able to use sudo:
 sudo -v
 
-# Then lock root:
+# 2. Your own user must have a password, or the provider's console is useless to you:
+sudo passwd -S <YOUR-USERNAME>     # the second field must be P
+
+# 3. Then lock root:
 sudo passwd -l root
 ```
 
-**Verify:**
+Verify:
+
 ```bash
-sudo passwd -S root
-# root L ...   (L = locked)
+sudo passwd -S root      # the second field is L
 ```
 
-**Recovery:** Cloud console → recovery / single-user mode → `passwd -u root` to unlock.
+Recovery: the provider's rescue system (section 12.2).
 
-### 8.7 Sudoers hygiene
+### 8.7 sudo settings
 
-**What:** Best-practice settings in `/etc/sudoers`.
-
-**Why it protects:**
+What: Safe defaults for sudo, and no free pass to root.
 
 | Setting | Why |
 |---|---|
-| `Defaults env_reset` | Don't pass user env to sudo commands (prevents `LD_PRELOAD` tricks) |
-| `Defaults secure_path=...` | Use a known PATH for sudo, not the user's PATH |
-| `Defaults use_pty` | Run in a pseudo-tty (better logging, blocks some TIOCSTI attacks) |
-| `Defaults mail_badpass` | Email root on sudo password failures |
-| `Defaults logfile=/var/log/sudo.log` | Log all sudo invocations |
+| `Defaults env_reset` | sudo does not pass your environment to the command. This blocks a family of tricks. |
+| `Defaults secure_path=...` | sudo uses a fixed search path, not yours |
+| `Defaults use_pty` | Commands run in their own terminal. This blocks a way to inject keystrokes. |
+| `Defaults logfile="/var/log/sudo.log"` | Optional. A separate log of every sudo command. |
 
-**How:** These are mostly default on Ubuntu 22.04+. Verify:
+How: The first three are the default on current Ubuntu and Debian. Check:
+
 ```bash
 sudo grep -E '^Defaults' /etc/sudoers
 ```
 
-If `use_pty` is missing, add via `sudo visudo`:
-```
-Defaults  use_pty
-Defaults  logfile="/var/log/sudo.log"
-```
+Add a missing line with `sudo visudo`. Never edit the file directly. `visudo` checks it before saving.
 
-**Caveat — NOPASSWD entries:** Avoid `NOPASSWD:ALL` for human users. Cloud-init may add this for the initial user in `/etc/sudoers.d/90-cloud-init-users`. Check and remove it:
-```bash
-sudo cat /etc/sudoers.d/*
-# If you see `your_user ALL=(ALL) NOPASSWD:ALL`, edit it out via visudo.
-```
-
-**Verify:**
-```bash
-sudo grep -E '^Defaults' /etc/sudoers         # env_reset, secure_path, use_pty present
-sudo grep -r 'NOPASSWD' /etc/sudoers.d/       # should be empty or expected entries only
-```
-
-### 8.8 On-box credentials — your server's own keys are a lateral-movement surface
-
-**What:** Inventory the secrets the box itself holds — outbound SSH keys, cloud
-credentials, API tokens, `.env` files — and scope each to least privilege. This
-is about what an attacker gets to do *next* if they ever land on this host.
-
-**Why it protects:** Every hardening control above is about keeping attackers
-*out*. This one limits the *blast radius* if one ever gets in. A box that stores
-a passwordless private key, a cloud credential, or an account-wide GitHub key
-hands the attacker a second target for free. The server's outbound credentials
-are part of its threat model, not just its inbound exposure.
-
-**How:**
-```bash
-# 1. Find private keys and credential files on the box
-ls -la ~/.ssh/                                    # private keys, config
-grep -rIl 'PRIVATE KEY' ~ 2>/dev/null             # stray private keys anywhere in $HOME
-ls -la ~/.aws ~/.config/gcloud ~/.kube ~/.docker/config.json 2>/dev/null
-find ~ -maxdepth 3 -name '.env' -o -name '*.pem' 2>/dev/null | grep -v node_modules
-
-# 2. See what the box's SSH keys can REACH (so you know the blast radius)
-grep -E 'Host |IdentityFile' ~/.ssh/config 2>/dev/null
-
-# 3. Check whether each private key is actually ENCRYPTED (passphrase-protected).
-#    A passphraseless key on disk is a free pivot for anyone who lands on the box.
-for k in ~/.ssh/*; do grep -qI 'PRIVATE KEY' "$k" 2>/dev/null || continue; \
-  ssh-keygen -y -P '' -f "$k" >/dev/null 2>&1 && echo "UNENCRYPTED: $k" || echo "encrypted:   $k"; done
-```
-
-For each credential found, apply least privilege:
-- **GitHub access:** prefer a **read-only, per-repository deploy key** scoped to
-  only the repos the box needs — *not* a key tied to your whole personal account
-  (which grants read/push to every repo you can touch, a supply-chain risk).
-  For multi-repo push, use a dedicated least-privilege machine-user.
-- **Interactive SSH keys:** add a passphrase and load via `ssh-agent` rather than
-  leaving a passphraseless key on disk.
-- **Cloud creds / tokens:** scope to the minimum IAM permissions; rotate; prefer
-  short-lived/instance credentials over long-lived static keys where available.
-- **`.env` files:** ensure `chmod 600`, never world-readable, never committed.
-- **Provider "app passwords":** treat as full-account credentials, not scoped ones. A mail-provider
-  app password typically **bypasses the account's MFA by design** (that is its purpose) and grants
-  *read* access to the mailbox, not just send. Since a mailbox receives password-reset links for
-  everything else, a leaked one is an account-takeover primitive. Prefer a transactional provider
-  with a genuinely scoped, send-only API key. If you must use one, know that rotating it means
-  **revoking the old entry** — issuing a new one does not invalidate the old.
-
-**Container environment variables are a credential store — and a readable one.**
-
-Secrets passed to containers via `environment:`/`--env` are stored in plaintext in the container
-config and visible to anyone who can talk to the Docker socket. Membership of the `docker` group
-is root-equivalent (§10), so "only the docker group can read it" is not the reassurance it sounds
-like — and the same values are exposed via `/proc/<pid>/environ` to root.
+Passwordless sudo. A line with `NOPASSWD: ALL` means that anyone who gets into that account is root at once. Cloud images add it for the first user in `/etc/sudoers.d/90-cloud-init-users`. Raspberry Pi OS installs made before release 6.2 (April 2026) have it too, in a file such as `/etc/sudoers.d/010_pi-nopasswd`. Remove it for people:
 
 ```bash
-# Inventory WHICH containers carry credential-shaped variables — names only, never values
+sudo grep -r NOPASSWD /etc/sudoers /etc/sudoers.d/
+sudo visudo -f /etc/sudoers.d/<FILE>      # delete the line, or remove NOPASSWD:
+```
+
+Make sure your user has a password first (`sudo passwd <YOUR-USERNAME>`), and keep a root session open while you test `sudo -v` in another one.
+
+If an automated job needs sudo, allow it the exact commands it needs, not `ALL`.
+
+Verify:
+
+```bash
+sudo grep -E '^Defaults' /etc/sudoers
+sudo grep -r NOPASSWD /etc/sudoers /etc/sudoers.d/     # empty, or only narrow entries you know
+```
+
+### 8.8 Credentials stored on the server
+
+What: List the secrets the server itself holds: SSH keys it uses to reach other machines, access tokens, cloud credentials, and `.env` files. Give each the least access it needs.
+
+Why: Everything above keeps attackers out. This limits what they can do next if one gets in. A server that holds a key with no passphrase, or a token for your whole GitHub account, hands the attacker a second target for free.
+
+How:
+
+```bash
+# 1. Private keys and credential files
+ls -la ~/.ssh/
+grep -rIl 'PRIVATE KEY' ~ 2>/dev/null | grep -v node_modules
+ls -la ~/.git-credentials ~/.netrc ~/.npmrc ~/.config/gh/hosts.yml ~/.docker/config.json \
+       ~/.aws ~/.config/gcloud ~/.kube 2>/dev/null
+find ~ /srv -maxdepth 4 \( -name '.env' -o -name '*.pem' \) -not -path '*/node_modules/*' 2>/dev/null
+
+# 2. Where the server's SSH keys can log in
+grep -iE '^\s*(Host|IdentityFile|ControlPersist) ' ~/.ssh/config 2>/dev/null
+
+# 3. Which private keys have no passphrase
+for k in ~/.ssh/*; do grep -qI 'PRIVATE KEY' "$k" 2>/dev/null || continue
+  ssh-keygen -y -P '' -f "$k" >/dev/null 2>&1 && echo "NO PASSPHRASE: $k" || echo "passphrase:    $k"; done
+```
+
+For each one, apply least access:
+
+- Access to GitHub or another code host. Prefer a read-only deploy key for the one repository the server needs. A token or key for your whole account lets an intruder read every repository you can read and push code to them. If the server must use a token, use a fine-grained one, limited to the repositories and permissions it needs. Leave out rights it never uses, such as deleting repositories.
+- SSH keys the server uses to log in to other machines. Each one is a path for an intruder. Remove paths you do not need. On the far side, limit what that key may do: a separate user, and a forced command or `restrict` in `authorized_keys` where possible. Do not let a production server log in to your personal computer.
+- Cloud credentials and API tokens. Give the least permissions, rotate them, and prefer short-lived credentials over ones that never expire.
+- `.env` files. Mode `600`, never readable by others, never committed.
+- Mail "app passwords". Treat them as full account passwords. They skip the account's two-factor login by design, and they can usually read the mailbox, not only send. Since a mailbox receives password-reset links, a leaked one can take over other accounts. Prefer a mail service with a send-only API key.
+
+Secrets in container environment variables. Values passed to a container with `environment:` are stored in plain text in the container's config. Anyone who can talk to the Docker socket can read them, and membership of the `docker` group is the same as root (section 10.2). List which containers carry them, by name only:
+
+```bash
 for c in $(docker ps --format '{{.Names}}'); do
   n=$(docker inspect "$c" --format '{{range .Config.Env}}{{println .}}{{end}}' 2>/dev/null \
-      | grep -icE '^[A-Z_]*(PASS|PASSWD|PASSWORD|SECRET|TOKEN|KEY|CRED|AUTH|DSN)[A-Z_]*=')
-  [ "$n" -gt 0 ] && echo "$c: $n credential-shaped env var(s)"
+      | cut -d= -f1 | grep -icE '(PASS|PASSWD|PASSWORD|SECRET|TOKEN|KEY|CRED|AUTH|DSN)')
+  [ "$n" -gt 0 ] && echo "$c: $n secret-looking variables"
 done
 ```
 
-Prefer file-based secrets (Docker/Swarm secrets, or a mounted `600` file the app reads) over
-environment variables where the application supports it.
+Where the app supports it, prefer a secret file (mode `600`, mounted into the container) over an environment variable.
 
-> **Convention — print key names, never values.** When auditing or logging secrets, do not try to
-> *redact* values with a pattern; enumerate the keys and print those alone. Redaction lists are a
-> losing game: a filter matching `PASSWORD|KEY|SECRET|TOKEN` silently misses `PASS`, `PWD`,
-> `CRED`, `DSN`, and anything else you did not think of, and one miss writes a live credential
-> into a log, terminal scrollback, or transcript that then has to be treated as compromised.
-> Grep for the *names*, and use `stat`/counts to describe the values.
+Two habits:
 
-**Create secrets owner-only, don't fix them afterwards.**
+- Print names, never values. When you audit or log secrets, list the variable names. Do not try to hide values with a pattern. A pattern always misses a case, and one miss writes a live secret into a log or a chat that you must then treat as leaked.
+- Create secret files private from the start. A script that writes a backup or a key should set `umask 077` before it creates the file. Creating the file first and running `chmod 600` afterwards leaves a moment when others can read it. Database backups are the common case:
 
-Any script that writes a dump, backup, or key should set `umask 077` *before* creating the file
-rather than `chmod 600`-ing it afterwards. Create-then-chmod leaves a window — often on a default
-`umask 002`, i.e. group-writable — during which the file is readable by others, and the window
-lasts as long as the write takes. Database dumps are the common case: they contain everything the
-database holds.
+  ```bash
+  ( umask 077
+    pg_dump ... | gzip > "$BACKUP_DIR/dump-$(date +%Y%m%d-%H%M%S).sql.gz" )
+  ```
+
+Verify:
 
 ```bash
-( umask 077
-  pg_dump ... | gzip > "$BACKUP_DIR/dump-$(date +%Y%m%d-%H%M%S).sql.gz" )
+ls -la ~/.ssh/                                # private keys are 600, and you can say what each one is for
+grep -iE '^\s*(Host|IdentityFile) ' ~/.ssh/config   # every entry is a target you intend
+find <BACKUP-DIR> -type f ! -perm 600         # no output is the good result
 ```
 
-Also `chmod 700` the directory itself, and re-check perms periodically — a script that relies on
-the ambient umask will silently start producing world-readable files if it is ever run from a
-different context (cron vs. an interactive shell can differ).
+Example: a server held an SSH key that its `~/.ssh/config` mapped to `github.com`, and the key belonged to the owner's personal account. A break-in on that server would have exposed every repository the owner could reach, and allowed pushes to them. The fix was a read-only deploy key for the one repository the server needed.
 
-**Verify:**
+### 8.9 Swap and memory limits
+
+What: A swap file, and memory limits on the things most likely to use too much.
+
+Why: This is about staying up, which is part of security. A server with no swap goes straight from "low on memory" to the kernel killing processes, and the kernel often picks the wrong one. A server that keeps running out of memory is as unavailable as one that was attacked.
+
+How:
+
 ```bash
-ls -la ~/.ssh/                # private keys are 600; you can name what each is for
-grep -E 'Host |IdentityFile' ~/.ssh/config   # every IdentityFile maps to an intended, scoped target
-find <BACKUP-DIR> -type f ! -perm 600        # any backup not owner-only is a finding
-```
-
-> Real example: this box held `~/.ssh/<key>` that `~/.ssh/config` mapped to
-> `Host github.com` — i.e. the VPS authenticated as the owner's *entire personal
-> GitHub account*. Not server-to-server access, but a breach would expose every
-> repo that account could reach (and allow malicious pushes). The fix is to swap
-> it for a read-only per-repo deploy key — shrinking the blast radius from "whole
-> account" to "these specific repos."
-
----
-
-### 8.9 Swap, zswap, and OOM containment
-
-**What:** A swap file, zswap in front of it, and cgroup memory limits on the things most likely to run away.
-
-**Why it protects:** A box with no swap has no graceful degradation — it goes straight from "under memory pressure" to the kernel shooting processes, and the kernel picks badly. A real incident on one of these boxes killed `systemd` and `dbus-daemon`, neither of which had anything to do with the process that exhausted memory. Availability is part of the threat model: a box that OOM-loops is as down as one that was breached.
-
-**How:**
-```bash
-# 1. Swap file. Sizing: this is an OOM cushion, not hibernation space.
-#    8G suits a 4-16G box; on a 32G+ box 4G is plenty, since if you are
-#    routinely 32G deep you have a capacity problem, not a swap problem.
-sudo fallocate -l 8G /swapfile        # ext4. On XFS use dd - fallocate leaves
-sudo chmod 600 /swapfile              # unwritten extents that mkswap rejects.
+# A swap file. 4G to 8G is enough. It is a cushion, not extra memory to plan with.
+sudo fallocate -l 8G /swapfile
+sudo chmod 600 /swapfile
 sudo mkswap /swapfile
-sudo swapon -p 10 /swapfile           # -p matches the fstab priority below;
-                                      # without it you get the default (-2)
-echo '/swapfile none swap sw,pri=10 0 0' | sudo tee -a /etc/fstab
-
-# 2. zswap - a COMPRESSED CACHE IN FRONT OF SWAP. With no swap device it does
-#    nothing at all, so the swap file above is a prerequisite, not an option.
-#    Runtime (immediate, lost on reboot):
-for p in "zstd compressor" "zsmalloc zpool" "25 max_pool_percent" "1 enabled"; do
-  set -- $p; echo "$1" | sudo tee /sys/module/zswap/parameters/$2 >/dev/null
-done
-#    Persistent (needs a reboot to take effect):
-sudo sed -i 's/^\(GRUB_CMDLINE_LINUX_DEFAULT="[^"]*\)"/\1 zswap.enabled=1 zswap.compressor=zstd zswap.zpool=zsmalloc zswap.max_pool_percent=25"/' /etc/default/grub
-sudo update-grub
-
-# 3. swappiness - TUNE PER WORKLOAD. This is not a one-size setting.
-echo 'vm.swappiness = 100' | sudo tee /etc/sysctl.d/99-swappiness.conf
-sudo sysctl -p /etc/sysctl.d/99-swappiness.conf
+sudo swapon /swapfile
+echo '/swapfile none swap sw 0 0' | sudo tee -a /etc/fstab
 ```
 
-**swappiness by workload — do not blanket-apply:**
+Raspberry Pi OS manages its own swap. Leave it as it is.
+
+Optional: zswap compresses memory pages before they go to the swap file, which makes swapping much faster. It needs a swap file to work. Turn it on with kernel options in `/etc/default/grub` (`zswap.enabled=1 zswap.compressor=zstd`), then run `sudo update-grub` and reboot. On kernels before 6.18 you can also choose the memory pool with `zswap.zpool=zsmalloc`. From 6.18 that option is gone, and the kernel always uses that pool.
+
+How eagerly to swap (`vm.swappiness`) depends on the work:
 
 | Workload | Value | Why |
 |---|---|---|
-| General web / app / DB host | `100` | With zswap, swapping is RAM-speed and compressed. Being aggressive is cheap. |
-| Realtime media (WebRTC, SFU, voice) | `10` | Swapping mid-call means jitter and audio artifacts. Swap should exist as an emergency backstop that is essentially never touched. |
+| Web apps and databases, with zswap on | `100` | Swapping to compressed memory is cheap |
+| Web apps and databases, no zswap | `60` (the default) | Swapping to disk is slow |
+| Live audio or video | `10` | Swapping in the middle of a call causes glitches. Swap is only an emergency reserve. |
 
-**Verify:**
-```bash
-swapon --show                                  # device, size, PRIO
-cat /sys/module/zswap/parameters/enabled       # Y
-sudo grep -r . /sys/kernel/debug/zswap/        # stored_pages > 0 once it engages
-sysctl vm.swappiness
-```
-
-#### Diagnosing an OOM — attribute the kill before you fix anything
-
-The single most important step, and the one most often skipped. `Killed process … (next-server)` tells you the victim, not where it lived. **`task_memcg` tells you which cgroup it was in, and that decides which layer you fix.**
+Before you fix an out-of-memory problem, find out what was killed and where it lived. This decides which limit helps.
 
 ```bash
-# Fast: -k limits to the kernel ring, --grep filters inside journald.
-# A client-side `journalctl | grep` over a busy journal will time out.
-sudo journalctl -k --since "14 days ago" \
-  --grep "Out of memory|oom_reaper|Killed process" --no-pager | tail -20
-
-# Count victims by name
-sudo journalctl -k --since "14 days ago" --grep "Out of memory" --no-pager \
-  | grep -oE 'Killed process [0-9]+ \(([^)]+)\)' \
-  | sed 's/.*(\(.*\))/\1/' | sort | uniq -c | sort -rn
+sudo journalctl -k --since "14 days ago" --grep "Out of memory|Killed process" --no-pager | tail -20
 ```
 
-Read the cgroup on each kill:
+Each record names a memory group (`task_memcg`):
 
-| `task_memcg` contains | The offender lived in | Fix at |
+| The group contains | The process lived in | Fix |
 |---|---|---|
-| `/system.slice/docker-<id>.scope` | a container | `mem_limit` on that service (§10.11) |
-| `/user.slice/user-<uid>.slice/...` | an interactive login — tmux, VS Code Server, a dev server | a limit on the **user slice** (below) |
-| `constraint=CONSTRAINT_NONE … global_oom` | nothing hit its own cap; the **whole box** ran out | both, plus swap |
+| `/system.slice/docker-<id>.scope` | A container | A memory limit on that container (section 10.11) |
+| `/user.slice/user-<uid>.slice/` | A login session: tmux, an editor's remote server, a development server | A limit on that user's sessions (below) |
+| `global_oom` | Nothing hit its own limit. The whole server ran out. | Both, plus swap |
 
-Getting this backwards wastes the fix. On one box here every large kill was `tmux-spawn-….scope` under `user.slice` — dev servers left running, not the production containers. Container limits would not have prevented a single one of them.
-
-#### Limiting the user slice
-
-On any box where someone logs in to work — VS Code Server, tmux, language servers, browser automation — that activity is uncapped by default and can OOM-kill production alongside it.
+Limit a user's sessions. On a server where someone also logs in to work, that work has no limit by default and can push production out of memory.
 
 ```bash
+systemctl show user-$(id -u).slice -p MemoryCurrent         # what the sessions use now
 sudo systemctl set-property user-$(id -u).slice MemoryHigh=5G MemoryMax=7G
 ```
 
-`MemoryHigh` throttles and reclaims under pressure; `MemoryMax` is the hard ceiling where the kernel kills **inside the slice**. Production containers never feel it.
+`MemoryHigh` slows the sessions down when they pass it. `MemoryMax` is the hard limit. Past it, the kernel kills something inside the sessions, and containers are not touched. Set `MemoryHigh` above the current use.
 
-Set `MemoryHigh` **above current usage** or you throttle from the moment it applies:
+Verify:
 
 ```bash
-systemctl show user-$(id -u).slice -p MemoryCurrent -p MemoryHigh -p MemoryMax
+swapon --show
+cat /sys/module/zswap/parameters/enabled       # Y if you turned zswap on
+sysctl vm.swappiness
+systemctl show user-$(id -u).slice -p MemoryHigh -p MemoryMax
 ```
 
-Budget so that `user slice max + container totals + ~1G host` stays under physical RAM.
+### 8.10 Servers that are also used for development
 
-**Note — the real fix is often workflow, not config.** If a production host is also someone's development workstation, the editor, its extensions, npx packages and agent tooling all run as the user that owns the production secrets and deploy keys. Limits contain the memory symptom; they do nothing about that.
+What: Rules for a server where you also write code, run package installs, or run coding agents.
 
----
+Why: Editors, their extensions, package installs, and agent tools all run as your user. On a production server, that user can read production secrets and holds the keys in section 8.8. A single bad package then reaches everything. Package attacks have become common: an attacker takes over a popular package, and its install script steals every token it finds.
 
-## 9. Phase 7 — Intrusion detection & monitoring
+How:
 
-*Set up detection and visibility. At this point your VPS is well protected; this phase surfaces anything that slips through.*
+- Best: keep development off production servers. Use a separate machine, or at least a separate user that cannot read the production folders and is not in the `docker` group.
+- Turn off install scripts for packages, and allow them one package at a time:
+  ```bash
+  npm config set ignore-scripts true
+  ```
+  pnpm, Yarn, and Bun already block them by default, and npm 12 does too.
+- Do not install a version that was published minutes ago. Most bad versions are found and removed within days.
+  ```bash
+  npm config set min-release-age 7        # days. Needs npm 11.10 or later.
+  ```
+  In pnpm the setting is `minimumReleaseAge` (in minutes) in `pnpm-workspace.yaml`.
+- Install from the lock file only, so that a build cannot pick up a new version by surprise: `npm ci`, or `pnpm install --frozen-lockfile`.
+- Turn on dependency alerts for your repositories (for example Dependabot on GitHub), so that you hear about a vulnerable package without having to look.
+- Keep the tokens on the server narrow (section 8.8). What an intruder can steal is limited by what is there.
+
+Verify:
+
+```bash
+npm config get ignore-scripts        # true
+npm config get min-release-age       # 7
+```
+
+## 9. Phase 7: Detection and monitoring
+
+By now the server is well protected. This phase helps you notice what gets through.
 
 ### 9.1 fail2ban
 
-**What:** Watches logs for repeated failed logins and temporarily firewall-bans the source IP.
+What: fail2ban watches the logs for repeated failed logins and blocks the source address for a while.
 
-**Why it protects:** Slows brute-force attempts and surfaces compromised IPs scanning you. Not a primary defence (key-only SSH already prevents brute-force from succeeding), but good for log noise reduction and fail-loud behaviour on any public service.
+Why: It slows down guessing and keeps logs quiet. It is not your main defence. Keys already make guessing useless.
 
-**How:**
+How:
+
 ```bash
 sudo apt install fail2ban
 
@@ -1433,14 +1293,19 @@ bantime  = 1h
 findtime = 10m
 maxretry = 5
 backend  = systemd
-banaction        = nftables
+banaction          = nftables
 banaction_allports = nftables[type=allports]
 
 [sshd]
 enabled = true
+port    = <SSH-PORT>
 
+# Ban for a week any address that keeps getting banned.
+# This jail reads fail2ban's own log FILE, so it must not use the systemd backend.
 [recidive]
 enabled  = true
+backend  = auto
+logpath  = /var/log/fail2ban.log
 bantime  = 1w
 findtime = 1d
 maxretry = 3
@@ -1449,397 +1314,361 @@ EOF
 sudo systemctl enable --now fail2ban
 ```
 
-**Verify:**
-```bash
-sudo systemctl is-active fail2ban      # active
-sudo fail2ban-client status            # lists active jails
-sudo fail2ban-client status sshd       # sshd jail running
-sudo fail2ban-client status recidive   # recidive jail running
-```
-
-**Note — custom SSH port:** the `[sshd]` jail matches failed-login log lines regardless of port, but its ban action is scoped to the port in the jail config, which defaults to `ssh` (22). If you moved SSH to a custom port (§5.3), add `port = <SSH-PORT>` under `[sshd]` so bans apply to the port attackers actually hit.
-
-**Note:** If sshd is invisible to the public (UFW + Tailscale-only from Phase 5), fail2ban will have nothing to ban on sshd — which is exactly right. It still earns its place on any public-facing service (HTTP auth, mail, etc.).
-
-**Note — `Total failed: 0` is not evidence of a broken jail.** On a key-only box (§5.2) the counter legitimately stays at zero: with `PasswordAuthentication no`, scanners are disconnected before they can present a password, so no `Failed password` line is ever written. The stock `sshd` filter in its default mode also ignores `Connection closed by authenticating user` — that pattern fires on ordinary aborted connections too, and only counts under `mode = aggressive`. A quiet counter on a custom port (§5.3) usually means the port is genuinely unattractive to scanners, not that detection is dead.
-
-**Gotcha — the journalmatch looks broken and isn't.** `sudo fail2ban-client get sshd journalmatch` prints:
-
-```
-_SYSTEMD_UNIT=sshd.service + _COMM=sshd
-```
-
-On Ubuntu the SSH unit is `ssh.service` (socket-activated, logging as `ssh.service`), and `sshd.service` may not exist at all — so this reads like a filter that can never match. It matches fine: in systemd journal syntax `+` is **OR**, not AND. The `_COMM=sshd` clause alone catches every sshd event regardless of unit name. Do not "fix" this — the edit is a no-op at best.
-
-**Prove the jail actually fires.** Config inspection cannot distinguish a working jail from a dead one; only a live event can. From a second host — never your only route in — make fewer than `maxretry` rejected logins and watch the counter move:
+Verify:
 
 ```bash
-# On the target box — note the starting numbers
+sudo systemctl is-active fail2ban
+sudo fail2ban-client status                 # lists sshd and recidive
+sudo fail2ban-client status sshd
+sudo fail2ban-client status recidive        # "File list" shows /var/log/fail2ban.log
+```
+
+Notes:
+
+- A count of zero is normal. On a server that accepts only keys, scanners are dropped before they can try a password, so no failure is logged. If SSH is private, there is nothing to ban at all. That is the good result.
+- The filter's `journalmatch` looks wrong and is not. On Ubuntu 24.04, `sudo fail2ban-client get sshd journalmatch` prints `_SYSTEMD_UNIT=sshd.service + _COMM=sshd`, while the service is called `ssh.service`. The `+` means "or", so the second part matches every message from the `sshd` program. Leave it.
+- Newer OpenSSH versions (9.8 and later) handle logins in a program named `sshd-session`. Older fail2ban filters look only for `sshd` and then see nothing. fail2ban 1.1.1 fixes this, and so do the fail2ban packages in Debian 13 and Ubuntu 26.04. If you installed fail2ban another way, do not guess. Run the test below.
+- fail2ban can also lengthen the ban for repeat offenders without the second jail: set `bantime.increment = true` in `[DEFAULT]`. Its developers now prefer that over `recidive`. Use one or the other.
+- A ban does not protect containers. fail2ban blocks traffic to the host. Traffic to a published container port takes another path (section 10.12) and is not blocked. Protect web logins at the reverse proxy.
+
+Prove it works. Reading the config cannot tell a working jail from a dead one. From a second machine, and not through your only way in, make two failed logins and watch the counter:
+
+```bash
+# On the server: note the numbers
 sudo fail2ban-client status sshd | grep -E "Currently failed|Total failed"
 
-# From ANOTHER host: two rejected attempts, safely under maxretry = 5
-for i in 1 2; do
-  ssh -o BatchMode=yes -o ConnectTimeout=6 -p <SSH-PORT> nosuchuser@<TARGET-IP> true
-done
+# From ANOTHER machine: two rejected attempts, safely below maxretry
+for i in 1 2; do ssh -o BatchMode=yes -o ConnectTimeout=6 -p <SSH-PORT> nosuchuser@<SERVER> true; done
 
-# Back on the target — the counter MUST increase
+# On the server: the counter must have gone up
 sudo fail2ban-client status sshd | grep -E "Currently failed|Total failed"
 ```
 
-Stay under `maxretry` so no ban is issued, and run it from a host you can afford to have banned. The counters age out after `findtime`, so there is nothing to undo.
+### 9.2 Check who logged in
 
-### 9.2 Audit trail: check who logged in
+What: Look at the login history for anything you do not expect.
 
-**What:** Reviewing `last`, `lastb`, and auth.log for unexpected access.
+Why: You cannot prevent every break-in, but you can notice one.
 
-**Why it protects:** Detection. You can't prevent every breach, but you can notice one.
+How:
 
-**How:**
 ```bash
-last -i -n 50                                           # successful logins
-sudo lastb -i -n 50                                     # failed logins
-sudo grep -E 'Accepted|Failed|Invalid' /var/log/auth.log | tail -100
+last -a -n 50                       # recent logins and where they came from
+sudo lastb -a -n 50                 # failed logins
+# Debian 13 and Ubuntu 26.04 dropped these two commands. Use:
+#   wtmpdb last          (package wtmpdb)
+#   sudo lslogins --failed
+
+# Ubuntu:
+sudo grep -hE 'Accepted|Failed|Invalid' /var/log/auth.log | tail -100
+# Debian, Raspberry Pi OS (and any system without /var/log/auth.log):
+sudo journalctl -t sshd -t sshd-session --since "-30d" | grep -E 'Accepted|Failed|Invalid' | tail -100
 ```
 
-Build a habit: check these monthly, after returning from a long trip, or any time something feels off.
+Do this monthly, after a long trip, and any time something feels wrong.
 
-**Verify:** No unexpected source IPs in `last` output. No unexpected usernames in failed logins. If you see an unfamiliar IP that successfully authenticated, treat it as a security incident.
+Verify: Every source address is one you know. If an unknown address logged in, treat it as a break-in: keep the logs, cut the server off, and rotate every secret it held.
 
-### 9.3 ssh-audit (one-shot SSH config scan)
+### 9.3 ssh-audit
 
-**What:** Scans your sshd's advertised crypto and config and reports weak items.
+What: A scanner that grades the encryption settings of your SSH server.
 
-**How (from a separate machine):**
+How (from another machine):
+
 ```bash
 pipx install ssh-audit
-ssh-audit -p <SSH-PORT> <vps-ip>
+ssh-audit -p <SSH-PORT> <SERVER>
 ```
 
-**Verify:** Want all-green after Phase 5's crypto tightening. Anything yellow or red — read its remediation tip.
+Verify: Mostly green after section 7.5. Read the advice for anything yellow or red.
 
-### 9.4 lynis (system-wide baseline audit)
+### 9.4 lynis
 
-**What:** Comprehensive Linux security baseline scanner. Outputs a "hardening index" score + per-control suggestions.
+What: A scanner that checks the whole system against a security baseline and prints suggestions.
 
-**How:**
+How:
+
 ```bash
 sudo apt install lynis
 sudo lynis audit system
 ```
 
-**Verify:** Hardening index ≥ 80 is excellent for a personal VPS. Skim "Suggestions" output and apply the non-noisy ones.
+Verify: Read the suggestions and apply the ones that make sense for your server. Run it again after big changes and compare.
 
-**Periodic:** Run monthly via cron, diff against last run, alert on regressions.
+### 9.5 Keep logs long enough
 
-### 9.5 Log retention
+What: Keep at least 30 days of logs, without letting them fill the disk.
 
-**What:** Ensure you can look back 30+ days for forensics.
+How: On Ubuntu, `/var/log/auth.log` is kept for four weeks by default. That is enough for most cases. Limit the size of the system journal:
 
-**How:** `/var/log/auth.log` and `/var/log/syslog` rotate via `logrotate`. Defaults rotate weekly and keep 4 weeks — fine for most cases. Tune in `/etc/logrotate.d/rsyslog` if you need longer.
-
-Cap journald disk usage in `/etc/systemd/journald.conf`:
-```
-SystemMaxUse=500M
-```
-
-Then reload:
 ```bash
+sudo mkdir -p /etc/systemd/journald.conf.d
+printf '[Journal]\nSystemMaxUse=500M\n' | sudo tee /etc/systemd/journald.conf.d/size.conf
 sudo systemctl restart systemd-journald
 ```
 
-**Verify:**
+Verify:
+
 ```bash
 journalctl --disk-usage
-# Archived and active journals take up X.XG on disk.
-grep 'SystemMaxUse' /etc/systemd/journald.conf    # 500M
 ```
 
-### 9.6 (optional) auditd
+### 9.6 Optional: auditd
 
-**What:** Kernel-level audit subsystem. Records execve, file access, and syscalls per a configured ruleset.
+What: The kernel's audit system. It records events such as program starts and file access, by rules you choose.
 
-**Why it protects:** Forensic audit trail. After an incident, auditd logs are gold.
+Why: After a break-in, these records show what happened.
 
-**How:**
+How:
+
 ```bash
-sudo apt install auditd audisp-plugins
-# Use a ruleset like Neo23x0/auditd or Ubuntu CIS — drop into /etc/audit/rules.d/
+sudo apt install auditd audispd-plugins
 sudo systemctl enable --now auditd
 ```
 
-**Verify:**
+Verify:
+
 ```bash
-sudo systemctl is-active auditd    # active
-sudo auditctl -l                   # lists active audit rules
+sudo systemctl is-active auditd
+sudo auditctl -l        # the active rules
 ```
 
-**Caveat:** Generates significant log volume. Only worth it if you have a SIEM or actively review logs.
+It writes a lot. It is worth it only if someone reads the output.
 
-### 9.7 (optional) debsums
+### 9.7 Optional: debsums
 
-**What:** Verifies installed package files match Debian's expected checksums. Detects tampered system binaries.
+What: Checks that the files of installed packages still match what the package shipped.
 
-**How:**
+How:
+
 ```bash
 sudo apt install debsums
-sudo debsums --changed    # files that no longer match the package
+sudo debsums --changed
 ```
 
-**Verify:** Running `sudo debsums --changed` on a clean system should produce no output. Any output is a finding worth investigating — it may be a legitimate config change or a tampered binary.
+Verify: No output on a clean system. Any file listed is worth a look. It may be a change you made, or a file someone tampered with.
 
-**Periodic:** Weekly cron, alert on any output.
+## 10. Phase 8: Docker
 
----
+Skip this phase if you do not run Docker.
 
-## 10. Phase 8 — Container hardening (Docker)
+### 10.1 Never expose the Docker daemon on the network
 
-*If you run Docker. Skip this section if you don't.*
+What: Docker can accept commands over a network port (2375 or 2376). Do not turn that on.
 
-### 10.1 Don't expose the Docker daemon over TCP
+Why: Anyone who can reach that port controls Docker, and controlling Docker means being root on the host.
 
-**What:** Docker can listen on a TCP socket (ports 2375/2376). Don't enable that on a public-internet host.
+How: By default Docker listens only on a local socket file, `/var/run/docker.sock`. Check that `/etc/docker/daemon.json` and the Docker service have no `tcp://` address.
 
-**Why it protects:** An exposed Docker socket without TLS = trivial root on the host. Full stop.
+Verify:
 
-**How:** Check that `/etc/docker/daemon.json` and the Docker systemd unit have no `tcp://` host argument. By default Docker listens only on `/var/run/docker.sock` (Unix socket), which is correct.
-
-**Verify:**
 ```bash
-sudo ss -tlnp | grep -E ':2375|:2376'
-# Should output nothing.
+sudo ss -tlnp | grep -E ':2375|:2376'       # no output
 ```
 
-### 10.2 docker group = root — understand the trade-off
+### 10.2 The docker group is root
 
-**What:** Adding a user to the `docker` group lets them run `docker` without sudo. That user can do `docker run -v /:/host --privileged ...` and gain root on the host.
+What: A user in the `docker` group can run Docker without sudo. That user can start a container that mounts the whole host disk, and so become root.
 
-**Why it matters:** `docker` group membership is effectively root. Don't grant it to accounts you don't fully trust.
+Why: Membership of the group is the same as root access. Give it only to accounts you trust completely.
 
-**Mitigation:** For a solo VPS where you are the docker user anyway, this is an acceptable trade-off. Rootless Docker or Podman eliminate it, but the migration cost is significant for personal infra.
+How: On a server where you are the only admin, this is an acceptable trade-off. Know that it also means: anything that runs as your user can become root.
 
-**Verify:**
+Verify:
+
 ```bash
-getent group docker
-# docker:x:999:<YOUR-USERNAME>
-# Review who's listed — should only be accounts you fully trust.
+getent group docker       # only accounts you trust completely
 ```
 
-### 10.3 Don't bind container ports to 0.0.0.0
+### 10.3 Do not publish container ports on every address
 
-**What:** `docker run -p 5432:5432 ...` publishes Postgres to **every interface**, bypassing UFW. Docker manages its own iptables rules in the FORWARD chain and they take effect regardless of UFW rules.
+What: `ports: "5432:5432"` publishes the port on every address of the server, and UFW does not stop it. Always give an address.
 
-**Why it protects:** Stops accidental internet exposure of internal services.
+Why: This is the most common way a database ends up open to the internet.
 
-**How:** Bind to localhost or Tailscale interface explicitly:
+How:
+
 ```yaml
 # docker-compose.yml
 services:
   postgres:
     ports:
-      - "127.0.0.1:5432:5432"     # localhost only — access via SSH tunnel
-      # OR
-      - "100.x.x.x:5432:5432"    # tailnet-only
+      - "127.0.0.1:5432:5432"     # this machine only. Reach it through an SSH tunnel.
 ```
 
-For services that only communicate with other containers via Docker's internal network (e.g. n8n → Postgres), don't publish ports at all — use Docker's internal DNS.
+If a service is only used by other containers, do not publish a port at all. Containers on the same Docker network reach each other by service name.
 
-**Verify:**
+Your defences, in order:
+
+1. Bind to `127.0.0.1`, as above. This is the main control. It stops the exposure at the source.
+2. The edge firewall (section 4.1). It blocks any published port you did not allow, even one added by a forgotten container.
+3. The DOCKER-USER rules (section 10.12). They do the same on the server itself.
+
+Do not set `"iptables": false` in Docker's config to solve this. Docker's own documentation warns that it will likely break container networking.
+
+You can also make `127.0.0.1` the default for published ports that give no address:
+
+```json
+{
+  "ip": "127.0.0.1",
+  "default-network-opts": { "bridge": { "com.docker.network.bridge.host_binding_ipv4": "127.0.0.1" } }
+}
+```
+
+Put this in `/etc/docker/daemon.json`. The first line covers Docker's default network. The second covers the networks that Compose creates, when they are created. The reverse proxy must then publish its ports with an explicit address, such as `"0.0.0.0:443:443"`.
+
+Some services need a public port of their own, for example a media server for calls. Publish it on purpose, and allow it at the edge firewall and in the DOCKER-USER rules.
+
+Verify:
+
 ```bash
-sudo ss -tulnp | grep -E '0\.0\.0\.0:|\[::\]:'    # only intended ports (TCP + UDP, IPv4 + IPv6)
+docker ps --format '{{.Names}}: {{.Ports}}' | grep -E '0\.0\.0\.0|\[::\]'    # only ports you mean to be public
+sudo ss -tulnp | grep -E '0\.0\.0\.0:|\[::\]:'                               # TCP and UDP, IPv4 and IPv6
 ```
 
-> **Why `-tulnp` and both address forms:** a TCP-only/IPv4-only check
-> (`ss -tlnp | grep 0.0.0.0:`) silently misses UDP services (mDNS/avahi on
-> 5353, some remote-desktop daemons) and anything bound to `[::]` (IPv6). A
-> forgotten daemon listening on `[::]:4000/udp` would pass the old check.
+Then test from outside the server (section 11).
 
-**UFW bypass defences (in order of preference):**
-1. **Bind to `127.0.0.1`/tailscale as above — the primary control.** It prevents exposure at the source *and* protects the internal vectors (other containers, localhost) a firewall doesn't see.
-2. **A cloud/provider firewall as the automatic backstop (§4.1).** It sits *upstream* of the box, so Docker's iptables rules can't bypass it — a default-deny edge blocks any `0.0.0.0` publish you didn't explicitly allow, even one added by a rogue or forgotten container. This is the layer that catches the mistake UFW silently lets through. Residual gaps: it can't distinguish a rogue container that grabs an *already-allowed* port (e.g. 443), and it only guards the internet edge — so keep #1 as well.
-3. The [`ufw-docker`](https://github.com/chaifeng/ufw-docker) helper script (makes UFW actually govern Docker), or a `DOCKER-USER` iptables rule.
-4. `"iptables": false` in `/etc/docker/daemon.json` — **advanced only**: disables Docker's automatic NAT, breaking container-to-container routing and Traefik's service discovery. Only if you're prepared to write all FORWARD rules manually.
+### 10.4 Keep Docker's AppArmor profile on
 
-> **Legit public container ports still go through the edge.** Some services genuinely need a public port that Docker publishes past UFW — e.g. a WebRTC media server (LiveKit: `7881/tcp` + `7882/udp`). Those must be **explicitly allowed at the cloud firewall**, and are a good reminder that the edge — not UFW — is where you reason about Docker exposure.
+What: Docker applies an AppArmor profile named `docker-default` to every container.
 
-> **Prove it from *outside*, not from the box.** After locking a port down, don't trust a probe run *on* the server: hairpin NAT and Docker's own NAT make a box's self-probe of its public IP lie — it can reach its own listener locally even when the internet can't (and vice-versa). Verify from a genuinely external vantage — a multi-node online port scanner, or `nc`/SSH from a network that isn't yours — **and** confirm the box logged *zero* inbound. Quick proof: publish a throwaway listener on a non-allowed port (`docker run --rm -p 0.0.0.0:5599:5432 postgres:16-alpine`), scan it from outside (expect all-timeout), confirm the container logged no connection, then tear it down. One "connected" result with an impossible sub-5 ms latency from a far-away node is a middlebox false positive, not a real reach — cross-check against the box's own logs.
+Why: A process that is root inside a container is still held back by the profile.
 
-### 10.4 Keep AppArmor's docker-default profile in enforce
+Verify:
 
-**What:** Docker automatically applies the `docker-default` AppArmor profile to containers.
-
-**Why it protects:** A process running as root inside a container is still constrained by the profile.
-
-**Verify:**
 ```bash
-sudo aa-status | grep docker-default    # in enforce mode
+sudo aa-status | grep docker-default
+docker inspect <CONTAINER> --format '{{.AppArmorProfile}}'     # docker-default
 ```
 
-### 10.5 Pin image versions
+Do not run containers with `--privileged` or `apparmor=unconfined` unless you know exactly why.
 
-**What:** Don't run `:latest` for production services; pin to specific tags or digests and bump intentionally.
+### 10.5 Pin image versions, and update them on a schedule
 
-**Why it protects:** A surprise image change can introduce vulnerabilities or break trust assumptions. Pinned + reviewed bumps are supply-chain hygiene.
+What: Name an exact version for each image. Then update that version on purpose and often.
 
-**How:**
+Why: An image tagged `latest` can change under you. But a pinned version only helps if you move it. A database pinned a year ago has missed a year of security fixes. Pinning with no update routine freezes the bugs in place.
+
+How:
+
 ```yaml
-image: postgres:17.6           # specific minor version
-# Or pin by digest for maximum strictness:
-# image: postgres@sha256:...
+image: postgres:17.6           # an exact version
 ```
 
-**Verify:**
+Then choose one way to keep it current:
+
+- A tool that opens update requests for you, such as Renovate or Dependabot. It reads your Compose files and Dockerfiles.
+- A monthly reminder to check each image for a new patch version, update the tag, and redeploy.
+- For a low-risk service, a tag that follows patch releases (for example `postgres:17`), plus a scheduled `docker compose pull && docker compose up -d`.
+
+Images you build yourself need the same care. Rebuild them regularly so they pick up fixes in their base image.
+
+Verify:
+
 ```bash
-docker ps --format 'table {{.Image}}\t{{.Names}}'
-# Review the Image column — no :latest tags should appear for persistent services.
+docker ps --format '{{.Image}}' | sort -u | while read -r i; do
+  printf '%s  built %s\n' "$i" "$(docker image inspect "$i" --format '{{.Created}}' | cut -c1-10)"
+done
+# No "latest" on long-running services, and no build date that is many months old.
 ```
 
-### 10.6 Restrict admin UIs behind the reverse proxy
+### 10.6 Keep admin pages off the public internet
 
-**What:** A reverse proxy (Traefik, Caddy, nginx) terminates TLS and routes to
-containers — but TLS is *encryption*, not *authentication*. An admin UI exposed
-through it (n8n editor, Portainer, Grafana, Adminer) is reachable by anyone on
-the internet; the only barrier is that app's own login. Put a **network-layer**
-gate in front of it.
+What: A reverse proxy (Traefik, Caddy, nginx) gives your apps HTTPS. HTTPS is encryption. It is not a login. An admin page behind the proxy can be reached by anyone, and only the app's own login protects it. Put a network gate in front.
 
-**Why it protects:** Application logins get brute-forced, leak via CVEs, or sit
-on default/weak credentials. For a UI only *you* use, there's no reason for the
-whole internet to even reach the login page. The key distinction: **admin UIs
-should be restricted; public endpoints (webhooks, the public site) must stay
-open.** Split them onto separate routers so you can lock one without breaking the
-other.
+Why: App logins get guessed, have bugs, or still use a default password. A page that only you use has no reason to be reachable by everyone. Public endpoints, such as webhooks and the site itself, must stay open. So split them into separate routes, and lock only the admin one.
 
-**How (Traefik labels — IP-allowlist on the admin router only):**
+How (Traefik labels):
+
 ```yaml
 labels:
   - "traefik.enable=true"
 
-  # Public router — e.g. webhooks. Stays open to the world.
+  # Public route, for example webhooks. Open to everyone.
   - "traefik.http.routers.app-webhook.rule=Host(`hooks.example.com`)"
   - "traefik.http.routers.app-webhook.entrypoints=websecure"
   - "traefik.http.routers.app-webhook.tls.certresolver=letsencrypt"
 
-  # Admin/editor router — restricted to your IP(s) via an allowlist middleware.
-  - "traefik.http.routers.app-editor.rule=Host(`app.example.com`)"
-  - "traefik.http.routers.app-editor.entrypoints=websecure"
-  - "traefik.http.routers.app-editor.tls.certresolver=letsencrypt"
-  - "traefik.http.routers.app-editor.middlewares=admin-allowlist"
-  - "traefik.http.middlewares.admin-allowlist.ipallowlist.sourcerange=203.0.113.4/32,100.64.0.0/10"
+  # Admin route. Only your own addresses may reach it.
+  - "traefik.http.routers.app-admin.rule=Host(`app.example.com`)"
+  - "traefik.http.routers.app-admin.entrypoints=websecure"
+  - "traefik.http.routers.app-admin.tls.certresolver=letsencrypt"
+  - "traefik.http.routers.app-admin.middlewares=admin-allowlist"
+  - "traefik.http.middlewares.admin-allowlist.ipallowlist.sourcerange=203.0.113.4/32"
 ```
-- `sourcerange` = your static IP(s) and/or your Tailscale CGNAT range
-  (`100.64.0.0/10`) so you reach it over the tailnet.
-- No static IP? Use a **forward-auth** middleware (Authelia, tinyauth,
-  oauth2-proxy) for an SSO/login gate at the proxy instead of an IP list.
-- Belt-and-braces at the app layer: enable the app's **MFA**, ensure the
-  first-run setup screen isn't still open, and disable unused public APIs
-  (e.g. n8n `N8N_PUBLIC_API_DISABLED=true`).
-- Public endpoints that must stay open (webhooks) should authenticate inbound
-  requests themselves (signed/HMAC tokens), since you can't IP-restrict them.
 
-**Verify:**
+- `sourcerange` holds your fixed address or addresses.
+- No fixed address? Put a login in front at the proxy instead, with a forward-auth service such as Authelia, tinyauth, or oauth2-proxy.
+- In the app as well: turn on two-factor login, make sure the first-run setup page is closed, and turn off features you do not use (for n8n, `N8N_PUBLIC_API_DISABLED=true`).
+- Public endpoints that must stay open should check each request themselves, for example with a signed token.
+
+Verify:
+
 ```bash
-# From a NON-allowlisted network: the admin host should be blocked at the proxy.
-curl -sI https://app.example.com/        # expect 403 (Forbidden) from Traefik
-# The public host should still serve:
-curl -sI https://hooks.example.com/      # expect 200/401 from the app, not 403
+# From a network that is not on the list:
+curl -sI https://app.example.com/        # 403 from the proxy
+curl -sI https://hooks.example.com/      # an answer from the app, not 403
 ```
 
-### 10.7 Data at rest & backups
+### 10.7 Data at rest and backups
 
-**What:** Two things that hardening guides routinely skip but matter most when
-you store real data: keeping it **encrypted at rest** and having **recoverable,
-off-box backups**. Relevant to any persistent data store (Postgres, n8n, Redis,
-uploaded files) — typically Docker volumes on this kind of box.
+What: Two things that matter most when you hold real data: the app's encryption key, and backups that live somewhere else.
 
-**Why it protects:** Perimeter hardening reduces the chance of compromise;
-encryption and backups limit the *damage* when something goes wrong — a breach,
-a bad `docker volume rm`, a disk failure, or a ransomware-style event. The
-failure that hurts most in practice isn't a missing firewall rule; it's
-discovering your only copy of client data is gone, or that a stolen DB dump was
-plaintext.
+Why: Hardening lowers the chance of a break-in. Backups limit the damage from everything else: a break-in, a deleted volume, a dead disk. The failure that hurts most is finding that the only copy of the data is gone.
 
-**How:**
-- **Application encryption keys:** many apps encrypt stored secrets only if a key
-  is set. n8n: confirm `N8N_ENCRYPTION_KEY` is set (credentials in Postgres are
-  encrypted with it) — **and back the key up separately**; lose it and the
-  encrypted data is unrecoverable. Treat it like a password, not a config value.
-  ```bash
-  docker exec <n8n-container> printenv | grep -q N8N_ENCRYPTION_KEY \
-    && echo "encryption key set" || echo "WARNING: no encryption key"
-  ```
-- **Know where the data lives:**
+How:
+
+- Know where the app keeps its encryption key, and back it up apart from the data. n8n, for example, encrypts saved credentials with a key. It creates one on first start and stores it in its data folder, unless you set `N8N_ENCRYPTION_KEY` yourself. If you lose the key, the saved credentials cannot be read.
+- Know where the data lives:
   ```bash
   docker volume ls
-  docker inspect <db-container> --format '{{range .Mounts}}{{.Source}} -> {{.Destination}}{{println}}{{end}}'
+  docker inspect <CONTAINER> --format '{{range .Mounts}}{{.Source}} -> {{.Destination}}{{println}}{{end}}'
   ```
-- **Backups — encrypted, off-box, automated:** dump the DB, encrypt the dump,
-  ship it off the server (object storage / another host). A backup that lives
-  only on the same VPS dies with it.
+- Back up on a schedule, encrypted, to another place. A backup that lives only on the same server is lost with it.
   ```bash
-  # Example: nightly encrypted Postgres dump pushed off-box
-  docker exec <db-container> pg_dump -U <user> <db> \
-    | gzip \
-    | gpg --encrypt --recipient you@example.com \
-    > /backups/db-$(date +%F).sql.gz.gpg
-  # then sync /backups to off-box storage (rclone/restic/aws s3 cp ...)
+  # Example: an encrypted database dump
+  ( umask 077
+    docker exec <DB-CONTAINER> pg_dump -U <USER> <DB> | gzip \
+      | gpg --encrypt --recipient <YOUR-KEY> > /backups/db-$(date +%F).sql.gz.gpg )
+  # then copy /backups to other storage, for example with rclone or restic
   ```
-  Prefer a tool like **restic** or **borg** (encrypted, deduplicated, incremental)
-  for anything beyond a toy setup.
-- **Test restores.** An untested backup is a hope, not a backup. Periodically
-  restore into a throwaway container and confirm the data is intact.
+  For anything beyond a small setup, use restic or borg. They encrypt, save space, and keep history.
+- Test a restore. A backup you have never restored is a hope. Every few months, load the latest backup into a scratch database and check the data.
 
-**Verify:**
+Verify:
+
 ```bash
-ls -lh /backups/                       # recent dumps exist
-gpg --list-packets /backups/<latest>.gpg >/dev/null 2>&1 && echo "encrypted ✓"
-# Off-box copy is current (check your remote: rclone lsl <remote>, restic snapshots, etc.)
-# Restore drill: load the latest dump into a scratch DB and sanity-check row counts.
+ls -lh /backups/                    # recent files exist, mode 600
+# The copy in the other place is current (rclone lsl, restic snapshots).
+# The last restore test worked, and you know its date.
 ```
 
-### 10.8 Put the origin behind a CDN/proxy and accept only its IPs (Cloudflare worked example)
+### 10.8 Behind a CDN: accept web traffic only from the CDN
 
-**What:** When your public sites sit behind a CDN/proxy (Cloudflare, Fastly, Bunny),
-visitors reach the *CDN* and the CDN reaches your *origin*. Anyone who discovers your
-origin IP can still connect to it **directly** — bypassing the CDN's WAF, rate-limiting,
-and bot protection. Close that door: make the origin accept 80/443 **only from the CDN's
-published IP ranges**.
+What: When your sites sit behind a CDN such as Cloudflare, visitors talk to the CDN and the CDN talks to your server. Anyone who learns your server's address can still connect to it directly and skip the CDN's protection. Close that door: accept ports 80 and 443 only from the CDN's address ranges.
 
-**Why it protects:** A proxied hostname hides your origin IP in DNS, but the IP leaks in
-practice (stale DNS records, TLS certificate logs, email headers, mass scanning). Once it's
-known, an attacker hits the origin directly and every protection you bought from the CDN is
-skipped. Restricting the origin to the CDN's ranges drops direct-to-IP traffic, so the CDN
-becomes the *only* way in.
+Why: The CDN hides your server's address in DNS, but addresses leak, through old DNS records, certificate logs, and mail headers. Once the address is known, direct traffic gets none of the filtering you set up at the CDN.
 
-**How — two layers.** Layer 0 is the real drop; Layer 7 is defence in depth.
+How:
 
-*Layer 0 — cloud firewall (see §4.1.1).* Restrict inbound 80/443 to the CDN's ranges.
-Cloudflare publishes them at `https://www.cloudflare.com/ips-v4` and `/ips-v6` (re-check
-before pasting — they change rarely but they do change):
-```
-# Cloudflare IPv4
-173.245.48.0/20 103.21.244.0/22 103.22.200.0/22 103.31.4.0/22 141.101.64.0/18
-108.162.192.0/18 190.93.240.0/20 188.114.96.0/20 197.234.240.0/22 198.41.128.0/17
-162.158.0.0/15 104.16.0.0/13 104.24.0.0/14 172.64.0.0/13 131.0.72.0/22
-```
-Set these as the **Source** on the 80 and 443 allow rules; the default `Block all` drops
-everyone else.
+At the edge firewall (section 4.1), set the source of the 80 and 443 rules to the CDN's ranges. Cloudflare publishes its ranges at `https://www.cloudflare.com/ips-v4` and `https://www.cloudflare.com/ips-v6`. Get the current list from there. Do not copy it from a guide, because it changes.
 
-*Layer 7 — Traefik `ipAllowList`.* So a firewall misconfig doesn't expose the origin. Because
-the CDN proxies the connection, **the source IP Traefik sees *is* the CDN edge IP** — so the
-default IP strategy is correct; no `depth`/`X-Forwarded-For` handling needed. Define it in a
-dynamic-config file and attach it at the entrypoint so every router is covered:
+At the proxy, as a second layer, in case the firewall rule is ever wrong. The proxy sees the CDN's address as the source, so a plain address list works. For Traefik, define it once in a dynamic config file and attach it to the entry point, so every route is covered:
+
 ```yaml
-# dynamic/cdn-only.yml  (file provider)
+# dynamic/cdn-only.yml
 http:
   middlewares:
     cdn-only:
       ipAllowList:
-        sourceRange:            # the CDN's IPv4 + IPv6 ranges
-          - 173.245.48.0/20
-          - 2400:cb00::/32
-          # ...the full list...
+        sourceRange:
+          - <CDN-RANGE-1>
+          - <CDN-RANGE-2>
+          # the full IPv4 and IPv6 list
 ```
+
 ```yaml
-# traefik.yml (static) — apply to every HTTPS router
+# traefik.yml (static config)
 entryPoints:
   websecure:
     address: ":443"
@@ -1847,270 +1676,173 @@ entryPoints:
       middlewares:
         - "cdn-only@file"
 ```
-Non-CDN sources now get **403** at the proxy.
 
-**Two gotchas worth knowing:**
-- **IPv6 bypass.** If your origin has a public IPv6 address and the proxy listens on it
-  (`[::]:80/443`), an IPv4-only firewall rule leaves the v6 door open. If the CDN reaches
-  your origin over IPv4 only (no `AAAA` record on the origin), bind the proxy's ports
-  **IPv4-only** so there's no v6 listener to bypass — with Docker, specify the host IP:
-  `- "0.0.0.0:443:443"` (see §10.3).
-- **Port 80 is optional.** With the CDN's "always use HTTPS" enabled, the CDN does the
-  http→https redirect at its *edge* and never touches your origin's port 80. Scope 80 to the
-  CDN like 443, or drop it entirely — visitors are unaffected either way.
+Notes:
 
-**Verify — from an *external, non-CDN* machine** (a second VPS, or a public TCP checker). A
-test from the box itself hairpins and won't traverse the edge firewall, so it proves nothing:
+- An address list proves that traffic came through the CDN. It does not prove it came through your account. Another customer of the same CDN can point their own setup at your server. For stronger proof, use the CDN's client certificates (Cloudflare calls this Authenticated Origin Pulls, with a certificate for your own zone), or a tunnel (Cloudflare Tunnel), which needs no open port at all.
+- IPv6. If the server has a public IPv6 address and the proxy listens on it, an IPv4-only rule leaves the IPv6 side open. Write rules for both, or publish the proxy on IPv4 only: `"0.0.0.0:443:443"`.
+- Port 80. If the CDN redirects to HTTPS at its own edge, your server may not need port 80 at all. Limit it to the CDN like 443, or close it.
+
+Verify, from a machine that is outside both your network and the CDN:
+
 ```bash
-# Direct to the origin IP, bypassing the CDN — should TIME OUT (firewall) or 403 (Traefik):
-curl -sS -o /dev/null -w '%{http_code}\n' --resolve app.example.com:443:<origin-ip> \
+# Straight to the server, skipping the CDN. Must time out, or return 403:
+curl -sS -o /dev/null -w '%{http_code}\n' --resolve app.example.com:443:<SERVER-IP> \
   --connect-timeout 6 https://app.example.com || echo "blocked"
-# Through the CDN — should still work:
-curl -sI https://app.example.com | head -1        # expect 200/3xx
+# Through the CDN. Must work:
+curl -sI https://app.example.com | head -1
 ```
 
-### 10.9 TLS issuance: prefer DNS-01 when the origin is locked down
+### 10.9 Certificates: prefer the DNS method when the server is locked down
 
-**What:** Let's Encrypt proves you control a domain via a *challenge*. **HTTP-01** answers an
-inbound request on port 80; **DNS-01** writes a temporary DNS `TXT` record. Once you've locked
-the origin to a CDN (§10.8), prefer **DNS-01** — it depends on no inbound port.
+What: Let's Encrypt checks that you control a domain before it issues a certificate. The HTTP method needs an incoming request on port 80. The DNS method writes a temporary DNS record. Once the server only accepts traffic from a CDN, prefer the DNS method. It needs no open port.
 
-**Why it protects:** HTTP-01 renewal only works while an inbound request can reach the origin
-on port 80. Behind a locked/proxied origin that's fragile — a CDN edge redirect, a tightened
-firewall rule, or an IPv4-only bind can silently break renewal, and you don't find out until a
-certificate **expires ~90 days later**. DNS-01 proves control out-of-band (an outbound API call
-that creates a `TXT` record), so renewal is independent of your inbound firewall — and it
-unlocks wildcard certificates.
+Why: The HTTP method works only while Let's Encrypt can reach port 80 on your server. Behind a CDN or a tight firewall that is fragile. Renewal can break without any sign, and you find out when the certificate runs out. The DNS method is an outgoing call, so the firewall does not affect it. It also allows wildcard certificates.
 
-**How (Traefik + Cloudflare — native, no scripting):** Traefik bundles the `lego` ACME library
-with built-in DNS providers, so DNS-01 is pure config:
+How (Traefik with Cloudflare DNS):
+
 ```yaml
-# traefik.yml (static)
+# traefik.yml (static config)
 certificatesResolvers:
   letsencrypt:
     acme:
-      email: "you@example.com"   # literal — Traefik does NOT expand ${ENV} in static config
+      email: "you@example.com"
       storage: "/etc/traefik/acme.json"
       dnsChallenge:
-        provider: cloudflare     # built-in; no plugin, no script
+        provider: cloudflare
         resolvers: ["1.1.1.1:53"]
 ```
+
 ```yaml
-# docker-compose.yml — the token reaches lego via the container environment
+# docker-compose.yml: the token reaches Traefik through its environment
 environment:
   - "CF_DNS_API_TOKEN=${CF_DNS_API_TOKEN}"
 ```
-- **Scope the token minimally:** a Cloudflare API token with `Zone:Read` + `DNS:Edit` on only
-  the zones you use. Optionally add **client-IP filtering** to your origin's egress IP — but the
-  container must actually egress from that IP (Docker containers are typically IPv4-only, which
-  is fine here).
-- **The `${ENV}` gotcha:** Traefik does **not** interpolate `${VAR}` inside its *static* config
-  file — the email above is read literally, so a `${ACME_EMAIL}` there silently fails. Secrets
-  like the DNS token are read by `lego` from the process **environment** (hence the compose
-  `environment:` line), not from the YAML. Only *dynamic* config files support templating.
 
-**Verify:**
+- Give the token the least rights: read the zone and edit DNS records, only for the zones you use.
+- Write real values in Traefik's static config file. Placeholders like `${ACME_EMAIL}` are not replaced there.
+- `acme.json` holds the private keys of your certificates. Keep it at mode `600`.
+
+Two changes at Let's Encrypt to plan for:
+
+- It no longer sends an email before a certificate expires. That stopped in June 2025. Watch certificate expiry yourself.
+- Certificates are getting shorter. The default goes from 90 days to 64 days in February 2027, and to 45 days in 2028. Renewal must be automatic and must work every time.
+
+Verify:
+
 ```bash
-docker logs <traefik-container> 2>&1 | grep -i 'dns-01'   # "type=dns-01" on issuance/renewal
-# and the served cert is a real CA cert, not the default self-signed:
+docker logs <TRAEFIK-CONTAINER> 2>&1 | grep -i 'dns-01' | tail -3
 echo | openssl s_client -servername app.example.com -connect app.example.com:443 2>/dev/null \
   | openssl x509 -noout -issuer -enddate
 ```
 
-### 10.10 Security response headers at the proxy
+### 10.10 Security headers at the proxy
 
-**What:** Set browser security headers (HSTS, `nosniff`, anti-clickjacking) **once** at the
-reverse proxy as a shared middleware applied to every site — rather than copy-pasting them per
-service.
+What: Set the browser security headers once at the reverse proxy, for every site.
 
-**Why it protects:** These headers tell browsers to enforce protections — force HTTPS (HSTS),
-stop MIME-sniffing (`nosniff`), block clickjacking (`X-Frame-Options`). Defining them per
-service **drifts**: sites disagree over time and new ones get forgotten entirely (the classic
-"three services have headers, the fourth has none"). One definition at the entrypoint covers
-every current and future site identically.
+Why: These headers tell browsers to protect your visitors: always use HTTPS, do not guess file types, do not show the site inside another site's frame. If each service sets its own, they drift apart, and a new service gets none. One definition at the entry point covers every site, now and later.
 
-**How (Traefik file provider + entrypoint):**
+How (Traefik):
+
 ```yaml
 # dynamic/security-headers.yml
 http:
   middlewares:
     security-headers:
       headers:
-        stsSeconds: 31536000       # HSTS — 1 year (min for preload eligibility)
-        stsIncludeSubdomains: true
-        stsPreload: true
-        contentTypeNosniff: true   # X-Content-Type-Options: nosniff
-        frameDeny: true            # X-Frame-Options: DENY (anti-clickjacking)
+        stsSeconds: 31536000         # tell browsers to use HTTPS only, for one year
+        contentTypeNosniff: true     # X-Content-Type-Options: nosniff
+        frameDeny: true              # X-Frame-Options: DENY
 ```
+
 ```yaml
-# traefik.yml — attach at the entrypoint so every router inherits it
+# traefik.yml: attach it at the entry point so every route gets it
 entryPoints:
   websecure:
     http:
       middlewares:
-        - "cdn-only@file"          # from §10.8
         - "security-headers@file"
 ```
-Ordering it after the CDN allowlist (§10.8) means non-CDN traffic is rejected before any work
-is done. `frameDeny` blocks *all* framing — exempt a site with a per-router middleware if it's
-meant to be embedded.
 
-**Verify:**
+Notes:
+
+- `frameDeny` blocks all framing. If one site is meant to be embedded, give that route its own headers.
+- `stsIncludeSubdomains` and `stsPreload` are left out on purpose. They affect every subdomain of your domain, including ones this server does not serve. Preloading is also very slow to undo. Add them for a domain only when you are sure every subdomain can use HTTPS for good.
+- On a new site, start with a short `stsSeconds`, such as 300, and raise it once everything works over HTTPS.
+
+Verify:
+
 ```bash
 curl -sI https://app.example.com | grep -iE 'strict-transport|x-frame|x-content-type'
-# expect: strict-transport-security, x-frame-options: DENY, x-content-type-options: nosniff
 ```
 
----
+### 10.11 Memory limits for containers
 
-### 10.11 Container memory limits
+What: A memory limit for each service.
 
-**What:** A cgroup memory ceiling per service.
+Why: A container with no limit can use all the memory of the host. The kernel then kills a process of its choice, often one that did nothing wrong. A limit turns "the server falls over" into "one container restarts".
 
-**Why it protects:** An unlimited container can consume all host RAM. When it does, the kernel OOM-killer chooses a victim globally and frequently picks something unrelated — the box loses a service that was behaving. A limit turns "the host falls over" into "one container restarts".
+How:
 
-**How:**
 ```yaml
 services:
   app:
-    mem_limit: 3g          # hard ceiling; container is killed at this point
-    mem_reservation: 1g    # soft target, reclaimed under pressure
+    mem_limit: 3g          # the hard limit. The container is killed past this point.
+    mem_reservation: 1g    # the soft target
     restart: unless-stopped
 ```
 
-**How to pick a number:** watch real peaks first, then set the limit **above** the true working set. A limit below it kills a container doing legitimate work, which is worse than no limit.
+Watch real use first, then set the limit above the normal peak. A limit that is too low kills a container that is doing honest work.
 
 ```bash
 docker stats --no-stream --format '{{.Name}}\t{{.MemUsage}}\t{{.MemPerc}}'
-docker inspect <name> --format '{{.Name}} {{.HostConfig.Memory}}'   # 0 = unlimited
 ```
 
-**Verify:** no service reports `0`, and the sum of limits plus host overhead stays under physical RAM.
+Verify:
 
-**Scope — this only helps for in-container offenders.** Check `task_memcg` on the actual OOM records first (§8.9). If the kills are under `user.slice`, limits here change nothing; cap the user slice instead.
-
----
-
-### 10.12 UFW does not govern container ports — use DOCKER-USER
-
-This is the single most common false-assurance trap on a Docker host. `ufw status` reports
-`Default: deny (incoming)` while every published container port is wide open, with no error and
-no log line.
-
-**Why.** Docker publishes a port with a DNAT rule in `nat PREROUTING`:
-
-```
--A DOCKER ! -i br-xxxx -p tcp --dport 443 -j DNAT --to-destination 172.18.0.2:443
+```bash
+docker ps -q | xargs docker inspect --format '{{.Name}} {{.HostConfig.Memory}}'    # 0 means no limit
 ```
 
-`PREROUTING` runs **before** the routing decision. Once the destination has been rewritten to the
-container's address, the kernel concludes the packet is not for this host and sends it down
-**FORWARD**. UFW's rules live in **INPUT**. They never meet.
+The limits, plus about 1G for the host, should add up to less than the memory of the server. This only helps when the process that runs wild is inside a container. Check the kill records first (section 8.9).
 
-It gets worse: Docker installs its own jumps *above* UFW's, so even UFW's forward chains are
-too late.
+### 10.12 UFW does not cover container ports: use DOCKER-USER
 
-```
--P FORWARD DROP
--A FORWARD -j DOCKER-USER        <- 1st: yours
--A FORWARD -j DOCKER-FORWARD     <- 2nd: Docker ACCEPTs published ports here
--A FORWARD -j ufw-before-forward <- 3rd: never reached for those packets
-```
+This is the most common false sense of safety on a Docker host. `ufw status` says "deny (incoming)" while every published container port is wide open. There is no error and no log line.
 
-`DOCKER-USER` is Docker's documented hook: the one chain it creates but never populates or
-rewrites. On a stock host it is empty, i.e. a no-op.
+Why it happens. When Docker publishes a port, it adds a rule that rewrites the destination of incoming packets to the container's address. This happens before the kernel decides where a packet goes. The kernel then sees a packet for another address and forwards it. UFW's rules sit on the path for packets addressed to the host itself. Forwarded packets never meet them.
 
-#### The rule that looks right and is wrong
-
-**Do not match on `--dport`.** By the time a packet reaches `DOCKER-USER`, DNAT has already
-rewritten the destination port to the **container** port. `--dport` therefore matches the
-container port, not the published one. Two consequences, both verified live:
-
-* `docker run -p 7881:80 nginx` is **allowed** by a `--dport 80,443` rule. Measured on a live
-  box: three requests to `:7881` incremented the `80,443` counter and the `DROP` rule stayed at
-  zero.
-* Where the proxy publishes `80:8000` and `443:8443` (common when Traefik runs as non-root on
-  high ports), a `--dport 80,443` rule sees `8000`/`8443` and **drops all web traffic**.
-
-Match the pre-NAT destination instead:
+Docker also puts its own forwarding rules ahead of UFW's:
 
 ```
--m conntrack --ctstate NEW --ctorigdstport 80 -j RETURN
+-A FORWARD -j DOCKER-USER          first: yours
+-A FORWARD -j DOCKER-FORWARD       second: Docker accepts published ports here
+-A FORWARD -j ufw-before-forward   third: too late for those packets
 ```
 
-`--ctorigdstport` is the original destination port — the published host port, which is what
-"open port 443" actually means. It accepts one port or range, so emit one rule per port.
+`DOCKER-USER` is the chain Docker keeps for you. Docker creates it and never changes it. On a fresh install it is empty and does nothing.
 
-#### Use a sub-chain you own
+The fix: a default-deny in DOCKER-USER. [`scripts/docker-user-firewall.sh`](scripts/docker-user-firewall.sh) installs it. It drops everything that arrives on the public interface for a container, except the ports you list.
 
-`DOCKER-USER` can have more than one manager (an egress allowlist, a provider agent). Never
-`-F DOCKER-USER`, and never delete by positional index parsed from `iptables -S`: the index is
-computed from one snapshot and used in a later write, so a concurrent change makes you delete
-someone else's rule. Silently, exit 0.
+```bash
+sudo install -m 700 scripts/docker-user-firewall.sh /usr/local/sbin/docker-user-firewall.sh
 
-Put every rule in a dedicated chain and enter it with a single jump. Cleanup is then `-F`/`-X`
-on a chain nobody else touches, which cannot harm another manager by construction.
+# The published ports that should be open to the internet:
+sudo tee /etc/default/docker-user-firewall <<'EOF'
+TCP_PORTS="80,443"
+UDP_PORTS=""
+EOF
 
-```sh
-#!/bin/sh
-set -eu
-WAN="${WAN:-eth0}"; SUB="DU-INBOUND"; TAG="du-inbound"; W="-w 10"
-TCP_PORTS="${TCP_PORTS:-80,443}"; UDP_PORTS="${UDP_PORTS:-}"
-
-add_ports() {   # $1=iptables|ip6tables  $2=tcp|udp  $3=comma list
-  _ipt="$1"; _proto="$2"; _list="$3"
-  [ -z "$_list" ] && return 0
-  for _p in $(echo "$_list" | tr ',' ' '); do
-    $_ipt $W -A "$SUB" -i "$WAN" -p "$_proto" -m conntrack --ctstate NEW \
-          --ctorigdstport "$_p" -m comment --comment "$TAG" -j RETURN
-  done
-}
-
-apply() {
-  IPT="$1"
-  $IPT $W -S DOCKER-USER >/dev/null 2>&1 || { echo "WARNING: no DOCKER-USER (FAIL-OPEN)" >&2; return 0; }
-  $IPT $W -N "$SUB" 2>/dev/null || true
-  $IPT $W -F "$SUB"
-  $IPT $W -A "$SUB" -i "$WAN" -m conntrack --ctstate ESTABLISHED,RELATED \
-        -m comment --comment "$TAG" -j RETURN
-  [ "$IPT" = ip6tables ] && $IPT $W -A "$SUB" -i "$WAN" -p icmpv6 \
-        -m comment --comment "$TAG" -j RETURN
-  add_ports "$IPT" tcp "$TCP_PORTS"
-  add_ports "$IPT" udp "$UDP_PORTS"
-  $IPT $W -A "$SUB" -i "$WAN" -m comment --comment "$TAG" -j DROP
-  $IPT $W -C DOCKER-USER -m comment --comment "$TAG" -j "$SUB" 2>/dev/null \
-    || $IPT $W -I DOCKER-USER 1 -m comment --comment "$TAG" -j "$SUB"
-  $IPT $W -C "$SUB" -i "$WAN" -m comment --comment "$TAG" -j DROP   # assert, or fail the unit
-  $IPT $W -C DOCKER-USER -m comment --comment "$TAG" -j "$SUB"
-}
+sudo /usr/local/sbin/docker-user-firewall.sh on
+sudo /usr/local/sbin/docker-user-firewall.sh status
 ```
 
-Details that matter:
-
-* **`-i eth0` scoping** keeps loopback-published ports, bridge traffic and any overlay interface
-  out of scope. Loopback publishes DNAT with `-d 127.0.0.1/32` and can never match it.
-* **`RETURN`, never `ACCEPT`.** `ACCEPT` terminates FORWARD traversal and bypasses
-  `DOCKER-FORWARD`'s per-container rules and inter-network isolation. `RETURN` resumes at the
-  next `FORWARD` rule.
-* **`ESTABLISHED,RELATED` first.** This is what keeps every outbound-initiated flow working, and
-  it is why a default-deny here does not sever normal operation. It also carries ICMP errors:
-  conntrack parses the embedded header and marks `fragmentation-needed` / `packet-too-big`
-  `RELATED`, so path-MTU discovery survives.
-* **UDP needs an explicit `NEW` allow.** Browser-initiated media (WebRTC) arrives inbound first;
-  `ESTABLISHED,RELATED` does not cover it.
-* **`-w 10` on every call.** The unit fires right after dockerd programs its own rules, the most
-  contended moment for `/run/xtables.lock`. Without `-w`, a lock failure is the trigger for every
-  other failure mode.
-
-#### Persistence
-
-There is no `iptables-persistent` on a stock Ubuntu box, so these rules die on reboot unless a
-unit re-applies them. A `oneshot` with `Requires=`/`After=docker.service` is sufficient —
-`Requires=` already carries restart propagation, so `PartOf=` adds nothing.
+Firewall rules do not survive a reboot by themselves. Install a service that applies them after Docker starts:
 
 ```ini
+# /etc/systemd/system/docker-user-firewall.service
 [Unit]
-Description=Apply DOCKER-USER firewall hardening (DU-INBOUND)
+Description=Default-deny for published Docker ports (DOCKER-USER)
 After=docker.service
 Requires=docker.service
 
@@ -2126,184 +1858,215 @@ TimeoutStopSec=60
 WantedBy=multi-user.target
 ```
 
-* **Always set `TimeoutStartSec`.** `Type=oneshot` defaults to `infinity`. A script that wedges
-  leaves the unit in `activating` forever, so `multi-user.target` never activates and **the boot
-  hangs** — with the chain still empty, i.e. fail-open.
-* **`ExecStop=` is not optional.** With `RemainAfterExit=yes` and no `ExecStop`,
-  `systemctl stop` removes *zero* rules; it only flips bookkeeping. Without it you have no
-  rollback.
-* **Never assert `systemctl is-active`.** A script that skips a missing chain exits 0, so the
-  unit reports `active` with nothing installed. Assert the rules and the jump:
-  `docker-user-firewall.sh status`.
-* An internal `Restart=always` revival of dockerd is not a restart *job* and re-runs nothing.
-  Docker does not flush `DOCKER-USER` on restart, so rules survive — but verify rather than assume.
-
-#### IPv6: know what you are actually protecting
-
-If no Docker network has `enable_ipv6`, there is no v6 DNAT and `net.ipv6.conf.all.forwarding=0`.
-A `[::]` published port is then served by the userland **`docker-proxy` host process**, so that
-traffic is delivered locally, traverses **INPUT**, and is governed by **UFW** — not by
-`DOCKER-USER`. Install the v6 rules anyway as future-proofing, but do not claim they are
-enforcing anything until a Docker network enables IPv6. Check before asserting:
-
-```sh
-sysctl net.ipv6.conf.all.forwarding
-ip6tables -t nat -S DOCKER
-docker network inspect <net> --format '{{.EnableIPv6}}'
+```bash
+sudo systemctl daemon-reload
+sudo systemctl enable --now docker-user-firewall.service
 ```
 
-#### UFW is one setting away from deleting all of this
+If you write your own rules, these are the points that matter. The script follows all of them.
 
-`/lib/ufw/ufw-init-functions::flush_builtins()` runs `iptables -F` **and `-X`** across every
-non-builtin chain in the filter table — which would destroy `DOCKER-USER`, every `DOCKER-*`
-chain and your sub-chain. It is gated on `MANAGE_BUILTINS` in `/etc/default/ufw`, `no` by
-default. **Never set it to `yes` on a Docker host.** Note also that `ufw_stop()` sets
-`-P FORWARD ACCEPT` transiently during a reload, which is why the sub-chain must end in an
-explicit `-j DROP` rather than relying on chain policy.
+- Do not match on `--dport`. By the time a packet reaches DOCKER-USER, its destination port has been rewritten to the container's port. A rule for `--dport 443` then matches the wrong thing. It lets through any published port that maps to a container's port 443, and it blocks a proxy that publishes 443 to an internal port such as 8443. Match the port the client connected to: `-m conntrack --ctorigdstport 443`.
+- Keep your rules in a chain of your own, and add one jump to it from DOCKER-USER. Other tools may also use DOCKER-USER. Never flush it, and never delete rules from it by position.
+- Use `RETURN` to let traffic through, not `ACCEPT`. `ACCEPT` skips the rules Docker uses to keep its networks apart.
+- Allow replies first (`--ctstate ESTABLISHED,RELATED`). Without that rule, containers cannot get answers to their own outgoing requests.
+- Limit the rules to the public interface (`-i <INTERFACE>`). Ports published on `127.0.0.1`, traffic between containers, and the VPN are then left alone.
+- End with an explicit `DROP`. Do not rely on the chain's default.
+- Pass `-w` to every `iptables` call, so it waits for the lock that Docker holds while it starts.
+- In the service, set a start timeout, and give it an `ExecStop`. Without `ExecStop`, stopping the service removes nothing.
+- Check the rules, not the service. A service can show "active" with no rules installed. `docker-user-firewall.sh status` checks the rules.
 
-#### Verifying it actually works
+IPv6. By default Docker's networks have no IPv6. A port published on `[::]` is then served by a small helper program on the host, and UFW does filter that traffic. The script installs IPv6 rules when Docker manages the IPv6 firewall, so you stay covered if you turn IPv6 on for a Docker network later.
 
-A negative control is the only real proof, and it must use a port your **edge/provider firewall
-allows** — otherwise the edge blocks the probe and you learn nothing about the host:
+One UFW setting can delete all of this. If `MANAGE_BUILTINS=yes` is set in `/etc/default/ufw`, a UFW reload deletes every chain it does not own, including Docker's. The default is `no`. Leave it.
 
-```sh
-docker run -d --rm --name fwtest -p <edge-allowed-port>:80 nginx:alpine
-# from off-box, before applying: must SUCCEED   (this is the gap)
-# from off-box, after  applying: must FAIL      (this is the fix)
+Docker's newer firewall mode. From version 29, Docker can use nftables in place of iptables. It is experimental and off by default. In that mode there is no DOCKER-USER chain, and this section does not apply. Check with `docker info | grep -i 'firewall backend'`.
+
+Verify. The only real proof is a test from outside, on a port that your edge firewall allows. If the edge blocks the test, you learn nothing about the host.
+
+```bash
+docker run -d --rm --name fwtest -p <EDGE-ALLOWED-PORT>:80 nginx:alpine
+# From outside, with the rules off: the port answers. This is the gap.
+# From outside, with the rules on:  the port does not answer. This is the fix.
 docker rm -f fwtest
+
+sudo iptables -L DU-INBOUND -n -v       # the counter on the DROP rule went up
 ```
 
-Then confirm the `DROP` counter moved (`iptables -L DU-INBOUND -n -v`) and that every legitimate
-service still answers. A `DROP` counter that stays at zero while the probe succeeds means your
-rule is matching the wrong thing — most likely `--dport` instead of `--ctorigdstport`.
+Then check that every real service still answers.
 
-#### Per-box UFW tables should differ
+Each server gets its own port list. Do not copy one list to all servers. A server that carries call media needs those ports, and the others must not have them open.
 
-Do not "standardise" UFW across a fleet. A box whose SSH is bound to an overlay interface should
-scope its SSH rule to that interface; a box carrying media ports needs them and the others must
-not. Mirroring a fleet to one table widens the surface on every box that did not need the extra
-ports. Document *why* each differs instead.
+### 10.13 More container settings worth having
 
-## 11. Post-hardening verification checklist
+What: A short list of settings that limit what a container can do if the app inside it is taken over.
 
-For a thorough **read-only** audit that writes a log you (or Claude Code) can grade against this playbook,
-use **[`scripts/audit.sh`](scripts/audit.sh)** together with
-**[`scripts/analyze-prompt.md`](scripts/analyze-prompt.md)**. For a quick inline spot-check, copy-paste
-this into the VPS and review the output:
+How:
+
+```yaml
+services:
+  app:
+    user: "1000:1000"                  # do not run as root inside the container
+    read_only: true                    # the container cannot change its own files
+    tmpfs: ["/tmp"]                    # a scratch folder in memory, if the app needs one
+    security_opt: ["no-new-privileges:true"]
+    cap_drop: ["ALL"]                  # then add back only what the app needs
+```
+
+- Do not mount the Docker socket into a container. A container that can talk to `/var/run/docker.sock` controls Docker, and so the host. Mounting it read-only does not help. A reverse proxy that finds its routes through Docker needs some access. Give it that access through a socket proxy that allows only read requests, or configure its routes in files.
+- Limit log size, or container logs will fill the disk. In `/etc/docker/daemon.json`:
+  ```json
+  { "log-driver": "json-file", "log-opts": { "max-size": "10m", "max-file": "3" } }
+  ```
+- Keep Docker itself updated. Fixes for container escapes arrive as updates to Docker, containerd, and runc. Section 8.1 shows how to include Docker's package source in automatic updates.
+
+Verify:
 
 ```bash
-#!/bin/bash
-echo "=== SSH effective config ==="
-sudo sshd -T | grep -Ei '^(port|permitroot|passwordauth|pubkey|kbdinteractive|usepam|authenticationmethods|maxauth|allowusers|x11|listenaddress|ciphers|macs|kexalgorithms)' | sort
+for c in $(docker ps --format '{{.Names}}'); do
+  docker inspect "$c" --format '{{.Name}} user="{{.Config.User}}" readonly={{.HostConfig.ReadonlyRootfs}} privileged={{.HostConfig.Privileged}} security_opt={{.HostConfig.SecurityOpt}}'
+  docker inspect "$c" --format '{{range .Mounts}}{{println .Source}}{{end}}' | grep -q docker.sock && echo "   mounts the Docker socket"
+done
+```
 
-echo; echo "=== TOTP enabled? ==="
-sudo grep -c pam_google_authenticator /etc/pam.d/sshd        # should be ≥ 1
+## 11. Verification checklist
 
-echo; echo "=== UFW status ==="
-sudo ufw status verbose
+For a full read-only audit, run [`scripts/audit.sh`](scripts/audit.sh). It writes a log that you, or Claude Code with [`scripts/analyze-prompt.md`](scripts/analyze-prompt.md), can grade against this playbook.
 
-echo; echo "=== fail2ban status ==="
+```bash
+sudo bash scripts/audit.sh
+```
+
+For a quick check by hand:
+
+```bash
+sudo sshd -T | grep -Ei '^(port|listenaddress|permitrootlogin|passwordauthentication|kbdinteractiveauthentication|authenticationmethods|allowusers|maxauthtries|x11forwarding) '
+sudo ss -tulnp | grep -E '0\.0\.0\.0:|\[::\]:'             # only ports you can name
+sudo ufw status verbose                                    # active, deny incoming
 sudo fail2ban-client status
-
-echo; echo "=== unattended-upgrades + auto-reboot ==="
-systemctl is-active unattended-upgrades
-grep -E 'Automatic-Reboot' /etc/apt/apt.conf.d/50unattended-upgrades
-
-echo; echo "=== AppArmor ==="
-sudo aa-status | head -5
-
-echo; echo "=== Critical sysctls ==="
-sysctl net.ipv4.tcp_syncookies net.ipv4.conf.all.rp_filter \
-       net.ipv4.conf.all.send_redirects net.ipv4.conf.all.log_martians \
-       fs.suid_dumpable fs.protected_hardlinks fs.protected_symlinks \
-       kernel.kptr_restrict kernel.dmesg_restrict kernel.unprivileged_bpf_disabled \
-       kernel.randomize_va_space
-
-echo; echo "=== Root account ==="
-sudo passwd -S root                                          # want: L
-
-echo; echo "=== Empty passwords ==="
-sudo awk -F: '$2==""{print "EMPTY:"$1}' /etc/shadow         # want: blank output
-
-echo; echo "=== Listening sockets (public — TCP + UDP, IPv4 + IPv6) ==="
-sudo ss -tulnp | grep -E '0\.0\.0\.0:|\[::\]:'               # only intended ports; -u catches UDP (mDNS etc.)
-
-echo; echo "=== Reboot required? ==="
-ls /var/run/reboot-required 2>&1                             # not found = good
-
-echo; echo "=== Tailscale ==="
-tailscale status
-systemctl is-enabled tailscaled
-
-echo; echo "=== Docker TCP socket ==="
-sudo ss -tlnp | grep -E ':2375|:2376'                        # want: no output
+apt-config dump | grep -E 'Unattended-Upgrade::Automatic-Reboot'
+ls /var/run/reboot-required 2>&1                           # "No such file" is the good result
+sudo passwd -S root                                        # L
+sudo grep -r NOPASSWD /etc/sudoers /etc/sudoers.d/         # empty, or entries you know
+tailscale status; tailscale funnel status
+sudo ss -tlnp | grep -E ':2375|:2376'                      # no output
+sudo /usr/local/sbin/docker-user-firewall.sh status        # active, if you run Docker
 ```
 
-Plus, from your laptop / a tailnet peer:
+Then test from outside. A server cannot test its own outside reach. A connection from the server to its own public address never leaves the machine, so it does not pass the edge firewall, and Docker's rules treat it differently. Test from a network that is not your own, or from another server:
 
 ```bash
-# SSH crypto grade
-ssh-audit -p <SSH-PORT> <vps-tailnet-ip>
-
-# Confirm public unreachability
-nc -vz <vps-public-ip> <SSH-PORT>    # should TIME OUT
+nc -vz -w 3 <PUBLIC-IP> <SSH-PORT>     # times out, if SSH is private
+nc -vz -w 3 <PUBLIC-IP> 443            # connects, if the site is public
+ssh-audit -p <SSH-PORT> <SERVER>       # over the private network
 ```
 
-**Verify reachability from *outside*, and confirm zero inbound.** A box can't reliably test its own external exposure — hairpin and Docker NAT make a self-probe of the public IP misleading (§10.3). Run the reachability checks from a network that isn't yours (or a multi-node online port scanner), and for anything you *just* closed, confirm the service logged no inbound connection. Trust the box's own logs over any single external "connected" result — a sub-5 ms hit from a distant scanner node is a middlebox artifact, not a real reach.
+Test the IPv6 address as well. For a port you have just closed, also check that the service logged no new connection.
 
----
+## 12. Recovery: if you lock yourself out
 
-## 12. Recovery: what to do if you lock yourself out
+### 12.1 SSH is gone, but the console works
 
-### 12.1 Lost SSH access but cloud console works
+1. Open the provider's web console. At home, connect a keyboard and screen.
+2. Log in as your own user, with its password.
+3. Look at what changed: `sudo journalctl -u ssh -n 100`, and the files in `/etc/ssh/sshd_config.d/`.
+4. Restore the backup: `sudo cp -a /root/etc-ssh.bak.<DATE>/. /etc/ssh/`
+5. `sudo sshd -t && sudo systemctl restart ssh`. On Ubuntu 24.04 also run `sudo systemctl daemon-reload && sudo systemctl restart ssh.socket`.
 
-1. Log into cloud-provider console (Contabo: Web Console; Hetzner: Cloud Console).
-2. Log in as your unprivileged user (or root if not locked).
-3. Check recent changes: `sudo journalctl -u ssh -n 100`, `cat /etc/ssh/sshd_config.d/*.conf`.
-4. Restore from backup: `sudo cp -a /root/etc-ssh.bak.<date>/* /etc/ssh/`.
-5. `sudo sshd -t && sudo systemctl restart ssh`.
+### 12.2 You cannot log in on the console either
 
-### 12.2 Lost SSH and root password is locked
+For example: root is locked, and your user has no password or you forgot it.
 
-If root is locked and your sudo user can't log in:
-1. Reboot into recovery / single-user mode (cloud-provider rescue boot).
-2. Mount the root filesystem.
-3. `chroot` into it.
-4. `passwd -u root` to unlock root and set a new password. Or fix the sshd config directly.
-5. Reboot, fix the underlying issue, re-lock root.
+1. Start the provider's rescue system. It boots a small separate system. At home, put the disk or SD card into another computer.
+2. Mount the server's disk, for example at `/mnt`.
+3. Fix the cause. To set a password: `chroot /mnt passwd <YOUR-USERNAME>`. To undo an SSH change, edit the files under `/mnt/etc/ssh/`.
+4. Reboot into the normal system and test.
 
-### 12.3 Lost TOTP device
+### 12.3 You lost the phone with the code generator
 
-If you saved your scratch codes from `google-authenticator`, use one at the verification prompt. Each is single-use.
+Use one of the emergency codes. Each works once.
 
-If you lost both phone and scratch codes, log in via cloud console:
+If you lost those too, log in on the console and run:
+
 ```bash
 mv ~/.google_authenticator ~/.google_authenticator.disabled
 ```
-Re-run `google-authenticator` to set up a new device.
 
-### 12.4 UFW lockout
+Then run `google-authenticator` again to set up a new device.
 
-Cloud console → `sudo ufw disable` → fix rules → `sudo ufw enable`.
+### 12.4 The firewall blocks you
 
-### 12.5 Tailscale failure + sshd bound to tailnet IP
+On the console: `sudo ufw disable`, fix the rules, `sudo ufw enable`.
 
-If you've done §7.6 (ListenAddress = Tailscale IP) and Tailscale stops working on the VPS:
-1. Cloud console → log in directly.
-2. Restart Tailscale: `sudo systemctl restart tailscaled`.
-3. If Tailscale can't recover: `sudo tailscale up` to re-authenticate.
-4. To remove the ListenAddress binding permanently: remove those lines from `/etc/ssh/sshd_config.d/99-local.conf`, then `sudo sshd -t && sudo systemctl restart ssh`.
+If the edge firewall blocks you, fix it in the provider's control panel. It does not depend on the server.
 
----
+### 12.5 The VPN is down and SSH listens only on it
 
-## 13. References
+1. Log in on the console.
+2. `sudo systemctl restart tailscaled`, then `tailscale status`.
+3. If it asks you to sign in again, run `sudo tailscale up` and open the link. The key has probably expired (section 4.2).
+4. To make SSH listen on every address again: delete `/etc/ssh/sshd_config.d/02-listen.conf`, then apply the change (section 5.3).
 
-- [Mozilla Infrastructure SSH Guidelines](https://infosec.mozilla.org/guidelines/openssh)
-- [OpenSSH manual page](https://man.openbsd.org/sshd_config)
-- [CIS Benchmarks for Ubuntu](https://www.cisecurity.org/benchmark/ubuntu_linux) (free PDF after signup)
-- [Ubuntu Security Hardening Guide](https://ubuntu.com/security/certifications/docs/22-04/usg)
-- [ssh-audit](https://github.com/jtesta/ssh-audit)
-- [Lynis](https://github.com/CISofy/lynis)
-- [Tailscale docs](https://tailscale.com/kb)
-- [PAM Google Authenticator docs](https://github.com/google/google-authenticator-libpam)
+## 13. Differences between systems and providers
+
+### Operating systems
+
+| Topic | Ubuntu 24.04 | Debian 12 and 13 | Raspberry Pi OS |
+|---|---|---|---|
+| How SSH is started | systemd opens the port (`ssh.socket`). See section 5.3. Ubuntu 26.04 is the same. | SSH opens its own port (`ssh.service`) | Same as Debian |
+| Login log | `/var/log/auth.log` | The journal only: `journalctl -t sshd -t sshd-session` | The journal only |
+| UFW | Installed, turned off | Not installed: `sudo apt install ufw` | Not installed |
+| Automatic updates | Installed and on | Install it (section 8.1) | Install it, and add the Raspberry Pi package source (see below) |
+| AppArmor | On | On | Off by default (see below) |
+| sudo for the first user | Asks for the password, except on some cloud images | Asks for the password | Asks for the password on installs from release 6.2 (April 2026). Older installs do not (section 8.7). |
+| Crash reporter that resets a kernel setting (apport) | Yes (section 8.4) | No | No |
+| cloud-init | On cloud images | On cloud images | Depends on the release |
+| Swap | None on most cloud images | None on most cloud images | Managed by the system (`rpi-swap`). Leave it. |
+| `last`, `lastb`, `lastlog` | Present | Removed in Debian 13 (section 9.2) | Removed on releases based on Debian 13 |
+
+Whatever the system, check the result and not the config file: `sshd -T` for SSH, `ss -tulnp` for open ports, `sysctl` for kernel settings.
+
+Raspberry Pi OS notes:
+
+- Automatic updates. Add this line to the `Origins-Pattern` block in section 8.1, so that packages from the Raspberry Pi source are updated too: `"origin=Raspberry Pi Foundation,codename=${distro_codename},label=Raspberry Pi Foundation";`
+- AppArmor. Install it with `sudo apt install apparmor apparmor-utils`. Then add `apparmor=1 security=apparmor` to the end of the single line in `/boot/firmware/cmdline.txt`, reboot, and check with `sudo aa-status`.
+
+Newer releases bring newer OpenSSH. Ubuntu 24.04 has 9.6, Debian 13 has 10.0, and Ubuntu 26.04 has 10.2. From OpenSSH 9.8, logins are handled by a program named `sshd-session`, which matters for fail2ban (section 9.1). From 9.9, a newer key exchange is available (section 7.5). Run the verify steps after every release upgrade.
+
+### Providers
+
+| Provider | Edge firewall | Rescue path |
+|---|---|---|
+| Contabo | Contabo Firewall, in the customer panel. Blocks all incoming traffic once it is assigned to the server. | VNC console, Rescue System |
+| Hetzner Cloud | Cloud Firewalls. With no rules, all incoming traffic is blocked. | Console, Rescue System |
+| DigitalOcean | Cloud Firewalls. Blocks what no rule allows. | Droplet Console, Recovery Console |
+| Vultr | Firewall Groups. A group with no rules does not filter anything. Add at least one rule. | Web console |
+| AWS EC2 | Security Groups. A new group allows nothing in. | EC2 Serial Console, EC2 Instance Connect |
+| AWS Lightsail | Instance firewall, with separate rules for IPv4 and IPv6 | Browser-based SSH |
+| Oracle Cloud | Security Lists and Network Security Groups | Instance console connection |
+| At home | Your router. Forward no ports. Check its IPv6 firewall. | Keyboard and screen, or the disk in another computer |
+
+Provider features change. After you set up an edge firewall, prove it works with a test from outside (section 11). Do not rely on this table.
+
+### A server at home
+
+- Do not forward ports from the router. Reach the server over the private network (section 4.2).
+- If a service must be public, prefer a tunnel (for example Cloudflare Tunnel or Tailscale Funnel) over a forwarded port. Your home address then stays hidden, and no port on the router is open.
+- Anyone with physical access can take the disk. Do not keep secrets on a home server that you could not afford to lose with the hardware.
+- The rest of the playbook applies as written.
+
+## 14. References
+
+- [OpenSSH manual: sshd_config](https://man.openbsd.org/sshd_config)
+- [ssh-audit](https://github.com/jtesta/ssh-audit) and its [hardening guides](https://www.ssh-audit.com/hardening_guides.html)
+- [Mozilla OpenSSH guidelines](https://infosec.mozilla.org/guidelines/openssh)
+- [Docker: packet filtering and firewalls](https://docs.docker.com/engine/network/packet-filtering-firewalls/)
 - [OWASP Docker Security Cheat Sheet](https://cheatsheetseries.owasp.org/cheatsheets/Docker_Security_Cheat_Sheet.html)
+- [OWASP NPM Security Cheat Sheet](https://cheatsheetseries.owasp.org/cheatsheets/NPM_Security_Cheat_Sheet.html)
+- [Tailscale documentation](https://tailscale.com/kb)
+- [google-authenticator-libpam](https://github.com/google/google-authenticator-libpam)
+- [fail2ban](https://github.com/fail2ban/fail2ban)
+- [Lynis](https://github.com/CISOfy/lynis)
+- [Let's Encrypt: integration guide](https://letsencrypt.org/docs/integration-guide/)
+- [HSTS preload list: read this before you add preload](https://hstspreload.org/)
+- [Cloudflare: protect your origin server](https://developers.cloudflare.com/fundamentals/security/protect-your-origin-server/)
+- [CIS Benchmarks](https://www.cisecurity.org/cis-benchmarks), for stricter needs
