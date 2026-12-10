@@ -548,6 +548,8 @@ Recommended, and required if SSH can be reached from the public internet. After 
 
 If SSH is reachable only over a private network, you may decide that a key with a passphrase is enough. Make that a decision you write down, not an accident.
 
+Skipping the second factor is reasonable when all three of these are true: SSH is reachable only over a private network (section 7.1), each key is tied to one source address with `from=` in `authorized_keys` (section 5.1), and the logins must run unattended, so nobody is there to type a code. If any of the three stops being true, add the second factor.
+
 Keep two SSH sessions open during this phase. A mistake in the login config locks out every new session.
 
 ### 6.1 One-time codes (TOTP)
@@ -906,7 +908,7 @@ Things to decide:
 - The reboot. A new kernel does nothing until the server reboots. With `Automatic-Reboot-WithUsers "true"`, the server reboots at the set time even while you are logged in, and anything running in `tmux` or `screen` stops. With `"false"`, it waits until nobody is logged in. A `tmux` session that is left open counts as logged in, so on a server you work on every day the reboot may never happen. If you choose `"false"`, check `/var/run/reboot-required` every week and reboot by hand.
 - The time. `04:00` is in the server's own time zone, which is often not yours. Check with `timedatectl`.
 - What it does not cover. It updates packages from the system's own sources, plus the ones you listed. It does not move you to a new release of the operating system, and it does not update container images (section 10.5).
-- On Ubuntu, Ubuntu Pro adds kernel patches that apply without a reboot (Livepatch) and security updates for more packages. It is free for a small number of machines. Check with `pro status`.
+- On Ubuntu, Ubuntu Pro adds kernel patches that apply without a reboot (Livepatch) and security updates for more packages. It is free for personal use on up to five machines, and paid for business use. Check with `pro status`.
 
 Verify:
 
