@@ -368,6 +368,14 @@ ssh-copy-id -p 22 <YOUR-USERNAME>@<SERVER>
 
 Use one key per device, and name each key after its device. When a device is lost you remove that one line from `authorized_keys`.
 
+If a device always connects from the same address, for example its address on your private network, tie the key to that address. Put `from="<ADDRESS>"` in front of the key in `~/.ssh/authorized_keys` on the server:
+
+```
+from="100.64.0.10" ssh-ed25519 AAAA... laptop
+```
+
+A copy of that key is then useless from anywhere else. Test a new login before you close your session.
+
 Verify:
 
 ```bash
@@ -1160,6 +1168,8 @@ done
 ```
 
 Where the app supports it, prefer a secret file (mode `600`, mounted into the container) over an environment variable.
+
+Container labels can be read the same way. Reverse proxies are often configured through labels, and a label can hold a login hash or a shared token (for example a basic-auth user list, or a header that the proxy adds). Treat those labels as secrets: do not print them, and prefer the proxy's file-based config for them.
 
 Two habits:
 

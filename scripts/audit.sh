@@ -6,6 +6,10 @@
 #
 # Usage:   sudo bash audit.sh [output-dir]
 # Output:  one log file (mode 600) in output-dir. The default is the folder this script is in.
+#          Pass - as the output-dir to print to the screen only and write no file.
+#
+# To audit another server without leaving a file on it:
+#   ssh <SERVER> 'sudo bash -s -- -' < audit.sh > audit-of-that-server.log
 #
 # The log shows how the server is set up: open ports, firewall rules, who can log in,
 # and where keys are stored. Treat it as private. Do not commit it or paste it anywhere public.
@@ -16,24 +20,27 @@ TS=$(date +%Y%m%d-%H%M%S)
 HOST=$(hostname)
 SCRIPT_DIR="$(cd "$(dirname "$0")" 2>/dev/null && pwd)"
 OUT_DIR="${1:-${SCRIPT_DIR:-.}}"
-OUT="${OUT_DIR}/security-audit-${HOST}-${TS}.log"
+if [ "$OUT_DIR" = "-" ]; then OUT=""; else OUT="${OUT_DIR}/security-audit-${HOST}-${TS}.log"; fi
 
 if [ "$(id -u)" -ne 0 ]; then
   echo "This audit needs root to see the full picture. Run it again with:  sudo bash $0"
   exit 1
 fi
-if [ ! -d "$OUT_DIR" ]; then
+if [ -n "$OUT" ] && [ ! -d "$OUT_DIR" ]; then
   echo "Output folder does not exist: $OUT_DIR"
   exit 1
 fi
 
-# Give the log to the user who ran sudo, before anything is written to it.
-# That way they can read it even if the script is stopped halfway.
-touch "$OUT" 2>/dev/null
-chmod 600 "$OUT" 2>/dev/null
-if [ -n "$SUDO_USER" ]; then chown "$SUDO_USER":"$(id -gn "$SUDO_USER" 2>/dev/null || echo "$SUDO_USER")" "$OUT" 2>/dev/null; fi
-
-exec > >(tee "$OUT") 2>&1
+if [ -n "$OUT" ]; then
+  # Give the log to the user who ran sudo, before anything is written to it.
+  # That way they can read it even if the script is stopped halfway.
+  touch "$OUT" 2>/dev/null
+  chmod 600 "$OUT" 2>/dev/null
+  if [ -n "$SUDO_USER" ]; then chown "$SUDO_USER":"$(id -gn "$SUDO_USER" 2>/dev/null || echo "$SUDO_USER")" "$OUT" 2>/dev/null; fi
+  exec > >(tee "$OUT") 2>&1
+else
+  exec 2>&1
+fi
 sec(){ printf '\n\n========== %s ==========\n' "$1"; }
 have(){ command -v "$1" >/dev/null 2>&1; }
 
@@ -51,7 +58,7 @@ authlog(){
 HOMES="/root $(ls -d /home/* 2>/dev/null)"
 
 echo "SECURITY AUDIT (read-only) | host=$HOST | $(date)"
-echo "Nothing is changed by this script. Log: $OUT"
+echo "Nothing is changed by this script. Log: ${OUT:-screen only, no file}"
 
 sec "SYSTEM"
 uname -a; grep -E 'PRETTY_NAME|VERSION_ID' /etc/os-release; uptime
@@ -177,7 +184,6 @@ if have fail2ban-client; then
   fail2ban-client status 2>&1
   for j in $(fail2ban-client status 2>/dev/null | sed -n 's/.*Jail list:[[:space:]]*//p' | tr ',' ' '); do
     echo "--- jail: $j ---"; fail2ban-client status "$j" 2>&1 | grep -iE 'currently|total|banned|file list'
-    echo "  backend: $(fail2ban-client get "$j" backend 2>/dev/null | tail -1)"
     fail2ban-client get "$j" journalmatch 2>/dev/null | tail -1 | sed 's/^/  journalmatch: /'
   done
 else echo "(fail2ban not installed)"; fi
@@ -192,6 +198,10 @@ ls -1 /etc/apt/sources.list.d/ 2>/dev/null
 echo "packages that can be upgraded now: $(apt list --upgradable 2>/dev/null | grep -c upgradable)"
 echo "held packages: $(apt-mark showhold 2>/dev/null | paste -sd' ')"
 echo "--- last lines of the unattended-upgrades log ---"; tail -5 /var/log/unattended-upgrades/unattended-upgrades.log 2>/dev/null
+if have needrestart; then
+  echo "--- services still running old versions of updated libraries (they need a restart or a reboot) ---"
+  needrestart -b -r l 2>/dev/null | grep -E 'NEEDRESTART-(KCUR|KEXP|SVC)' || echo "(none)"
+fi
 
 sec "APPARMOR"
 if have aa-status; then
@@ -230,7 +240,13 @@ echo "--- NOPASSWD grants (review each one) ---"; grep -rIE 'NOPASSWD' /etc/sudo
 sec "SSH authorized_keys (who can log in; fingerprints and comments only)"
 for h in $HOMES; do
   for ak in "$h/.ssh/authorized_keys" "$h/.ssh/authorized_keys2"; do
-    [ -f "$ak" ] && { echo "# $ak ($(stat -c '%a %U:%G' "$ak"))"; ssh-keygen -lf "$ak" 2>&1 | sed 's/^/  /'; }
+    [ -s "$ak" ] || continue
+    echo "# $ak ($(stat -c '%a %U:%G' "$ak"))"
+    ssh-keygen -lf "$ak" 2>&1 | sed 's/^/  /'
+    # Options written in front of a key limit it, for example from="address" or restrict.
+    # Print the options and the comment only, never the key.
+    awk '!/^[[:space:]]*(#|$)/ { o=""; for (i=1; i<=NF; i++) { if ($i ~ /^(ssh-|ecdsa-|sk-)/) break; o = o " " $i }
+         print "  limits:" (o == "" ? " none" : o) "  (" $NF ")" }' "$ak"
   done
 done
 sec "SSH private keys on this server (a key with no passphrase lets an intruder move on to other machines)"
@@ -300,12 +316,20 @@ sec "HOST INTEGRITY TOOLS (information only)"
 for t in rkhunter chkrootkit aide auditd debsums lynis; do have "$t" && echo "  $t: installed" || echo "  $t: not installed"; done
 
 # The SUID scan runs last because it is the slowest part. Everything else is already in the log.
-# Docker and snap image folders and big caches are skipped, and the scan stops after 90 seconds.
-sec "SUID BINARIES (image folders and caches skipped; stops after 90 seconds)"
-timeout 90 find / -xdev \( -path /var/lib/docker -o -path /var/lib/containerd -o -path /snap -o -path /var/lib/snapd -o -name node_modules -o -name .cache -o -name .vscode-server -o -name .git -o -name .nvm \) -prune -o -perm -4000 -type f -print 2>/dev/null | sort
-echo "(if this list looks cut off, the scan reached its 90 second limit; run it again)"
+# System folders are scanned first and in full. The rest of the disk gets a time limit, because
+# a large data disk can take many minutes to walk.
+sec "SUID BINARIES"
+echo "--- system folders ---"
+find /usr /bin /sbin /opt /etc -xdev -perm -4000 -type f 2>/dev/null | sort -u
+echo "--- everywhere else (image folders and caches skipped; stops after 90 seconds; want: none) ---"
+timeout 90 find / -xdev \( -path /usr -o -path /bin -o -path /sbin -o -path /opt -o -path /etc -o -path /proc -o -path /sys -o -path /var/lib/docker -o -path /var/lib/containerd -o -path /snap -o -path /var/lib/snapd -o -name node_modules -o -name .cache -o -name .vscode-server -o -name .git -o -name .nvm \) -prune -o -perm -4000 -type f -print 2>/dev/null | sort
+if [ "${PIPESTATUS[0]}" -eq 124 ]; then
+  echo "NOTE: the scan reached its 90 second limit before it covered the whole disk."
+else
+  echo "(scan complete)"
+fi
 
 sec "DONE"
 echo "Read-only audit complete. No changes were made to this system."
-echo "Log written to: $OUT"
+echo "Log written to: ${OUT:-screen only, no file}"
 echo "Next: grade the log against HARDENING.md, or give it to Claude Code with scripts/analyze-prompt.md."
