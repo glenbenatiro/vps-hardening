@@ -59,6 +59,7 @@ Any server with a public address is probed all day by automated scanners. They l
 - Each control in HARDENING.md has four parts: What, Why, How, and Verify.
 - Code blocks are ready to copy. A value you must replace is written in angle brackets, like `<SSH-PORT>`.
 - Every change has a verify step. Do not trust a setting until you have seen the new behaviour.
+- Writing style: short, plain sentences. No long dashes. Bold text only where it is really needed. Paragraphs are not hard-wrapped.
 
 ## Keep the audit log private
 
