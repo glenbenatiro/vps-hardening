@@ -1,51 +1,43 @@
 # Audit analysis prompt
 
-Paste everything below the line into Claude Code running **on the VPS you audited**, after you've run
-`audit.sh`. It only reads the log the script produced; it changes nothing. It grades the box against
-[`../HARDENING.md`](../HARDENING.md).
+Run `audit.sh` first. Then paste everything below the line into Claude Code on the server you audited. The prompt only reads the log. It changes nothing. It grades the server against [`../HARDENING.md`](../HARDENING.md).
 
 ---
 
-You are reviewing a READ-ONLY security audit of the Ubuntu/Debian VPS you are running on. I ran
-`audit.sh` (in this `scripts/` folder) with sudo; it wrote its log into this same folder, named
-`security-audit-<hostname>-<timestamp>.log`.
+You are reviewing a read-only security audit of the Debian, Ubuntu, or Raspberry Pi OS server you are running on. I ran `audit.sh` (in this `scripts/` folder) with sudo. It wrote its log into this folder, named `security-audit-<hostname>-<timestamp>.log`.
 
-Read the most recent `security-audit-*.log` in this folder — do **not** run the audit yourself and do
-**not** change anything — and produce a security assessment mapped to the controls in `../HARDENING.md`.
+Read the newest `security-audit-*.log` in this folder. Do not run the audit yourself, and do not change anything. Produce a security assessment that maps to the controls in `../HARDENING.md`.
 
-**First, establish this box's intended exposure** so you can judge "extra" ports fairly. Ask me (or infer
-from context) the **expected public port set** and the **SSH access model**:
-- Public web box: typically `80` + `443`, plus any deliberately-published service ports (e.g. a WebRTC
-  media server's `7881/tcp` + `7882/udp`).
-- SSH: is it **public on a custom port**, or **tailnet-only** (no public SSH port; reachable only over
-  Tailscale)? On a tailnet-only box there should be **no** public SSH listener.
-- Note: a cloud/provider firewall is edge-side and does **not** appear in the log (HARDENING.md §4.1) —
-  treat edge filtering as confirmed separately; judge the on-box picture.
+First, find out what this server is meant to expose, so you can judge extra ports fairly. Ask me if you cannot tell:
 
-**Assess each item PASS / ATTENTION / FAIL, with one line of evidence quoted from the log:**
+- Which ports should be public? A web server usually has 80 and 443, plus any service port that is published on purpose.
+- How is SSH reached? Is it public on its own port, or only over a private network such as Tailscale? On a private-only server, no public address should accept SSH.
+- Do other machines log in to this server by themselves (other servers, CI, backups)?
+- An edge firewall (the provider's firewall, or a home router) is outside the server and does not appear in the log (HARDENING.md section 4.1). Judge what is on the server. Say that the edge must be checked separately, with a test from outside.
 
-1. **SSH** (§5) — root login disabled, password auth disabled, pubkey enabled, listening only on the
-   intended port/interface (no stray `:22`), TOTP present if expected (§6), modern crypto (§7.5).
-2. **Host firewall** (§4.3) — UFW active, default deny incoming.
-3. **Exposed ports** (§4.4, §10.3) — only the expected public set. Flag ANY other `0.0.0.0`/`[::]`
-   listener or Docker `0.0.0.0` publish; say whether it maps to an allowed/intended port or should be
-   rebound to `127.0.0.1`.
-4. **fail2ban** (§9.1) — active; `[sshd]` jail present and (if SSH is public) scoped to the right port.
-5. **Unattended-upgrades** (§8.1) — enabled; note if `Automatic-Reboot` is unset and if updates/reboot
-   are pending.
-6. **OS hardening** (§8.2–8.5) — AppArmor active; the sysctl network/fs/kernel values are set.
-7. **Accounts** (§3.2, §8.6, §8.7) — only `root` at UID 0; no empty passwords; root password locked; no
-   unexpected `NOPASSWD` sudoers.
-8. **On-box credentials** (§8.8) — flag every **UNENCRYPTED** private key (pivot risk) and note what each
-   reaches; flag any account-wide GitHub key vs a scoped deploy key.
-9. **authorized_keys** — every entry expected/known; flag anything unrecognized.
-10. **Secrets at rest** — flag any group/other-readable `.env` or key files.
-11. **Forgotten services** (§7.7) — flag remote-desktop daemons, avahi/mDNS, or unexpected lingering
-    `--user` services.
-12. **Signs of compromise** (§9.2) — are recent logins all from expected sources? Any surprising
-    successful-login source, user cron job, recently-modified systemd unit, process from `/tmp`/`/dev`,
-    or unusual SUID binary? State explicitly whether it looks clean.
+Grade each item PASS, ATTENTION, or FAIL. Quote one line of evidence from the log for each.
 
-**Output:** a compact per-item table (PASS / ATTENTION / FAIL + quoted evidence), then a prioritized
-"Fix these" list tiered as in `../SKILL.md` (Tier 0 critical → Tier 3 nice-to-have), then a one-sentence
-signs-of-compromise verdict. Cite a log line for every claim; do not assert anything the log doesn't show.
+1. SSH (section 5). Root login is off. Password login and keyboard-interactive login are off, unless a second factor is set up. It listens only on the intended port and address. The effective values come from `sshd -T`, and no earlier config file overrides the hardening file (section 5.0). Modern encryption only (section 7.5).
+2. Second factor (section 6). Present where SSH is public. If SSH is private and there is none, mark ATTENTION and ask whether that was a decision.
+3. Host firewall (section 4.3). UFW is active and denies incoming traffic by default.
+4. Open ports (sections 4.4 and 10.3). Only the expected public set. Flag every other listener on `0.0.0.0` or `[::]`, and every container published on every address. Say whether it should be kept, narrowed to `127.0.0.1`, or removed.
+5. Container firewall (section 10.12). If containers publish on every address, DOCKER-USER must end in a default-deny, and must not match on `--dport`. Repeat any FINDING line from the log.
+6. fail2ban (section 9.1). Active. The `sshd` jail covers the right port. The `recidive` jail reads the log file, not the journal.
+7. Automatic updates (section 8.1). On. Note whether a reboot is waiting, how old the running kernel is compared with the newest installed one, and whether every package source is in the allowed list.
+8. OS hardening (sections 8.2 to 8.5). AppArmor is active. The kernel settings have the expected values.
+9. Accounts and sudo (sections 3.2, 8.6, 8.7). Only root has UID 0. No empty passwords. The root password is locked. No unexpected `NOPASSWD` line. Only trusted accounts are in the `sudo` and `docker` groups.
+10. Keys that can log in (`authorized_keys`). Ask me to confirm each key. Flag any I do not recognize.
+11. Credentials on the server (section 8.8). Flag every private key with no passphrase and say where it can log in. Flag open SSH master sockets. List the stored credential files and ask whether each token is as narrow as it can be.
+12. Secrets at rest. Flag every `.env` or key file that group or others can read.
+13. Docker (sections 10.1 to 10.13). No daemon port on the network. Flag privileged containers, containers on the host network, containers that mount the Docker socket, containers with no memory limit, and images that were built many months ago.
+14. Forgotten services (section 7.7). Remote-desktop packages, avahi, users with lingering turned on, failed units.
+15. Private network (section 4.2). If Tailscale is installed: key expiry is off, and nothing is published with Funnel.
+16. Signs of a break-in (section 9.2). Are all recent logins from sources I would expect? Any unknown cron job, a service file that changed recently, a process running from a temporary folder, or an unusual SUID binary? Say plainly whether it looks clean.
+
+Output:
+
+1. A table with one row per item: the grade and the quoted evidence.
+2. A "Fix these" list, in tiers as in `../SKILL.md` (Tier 0 first).
+3. One sentence on signs of a break-in.
+
+Quote a log line for every claim. Do not state anything the log does not show. If the log cannot answer an item, say so and say what would.
